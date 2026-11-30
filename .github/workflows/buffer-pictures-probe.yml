@@ -1,8 +1,9 @@
 name: Buffer pictures probe
 
-# Asks Buffer whether one X post may carry 9 or 10 pictures (5 and 8 passed on 2026-11-30). For each count it schedules
-# one post 30 days out, reads back its status and the pictures it kept, and deletes it at once, so nothing is published.
-# A post it cannot delete fails the run and prints its id: delete it by hand in Buffer. Run by hand only (Issue #706).
+# Asks Buffer whether one X post may carry 20 pictures (5, 8, 9 and 10 passed on 2026-11-30). It schedules one post
+# 30 days out, reads back its status and the pictures it kept (up to 3 reads, until all are ready), and deletes it at
+# once, so nothing is published. A post it cannot delete fails the run and prints its id: delete it by hand in Buffer.
+# Run by hand only (Issue #706).
 on:
   workflow_dispatch:
 
@@ -35,7 +36,7 @@ jobs:
           const log = (o) => console.log(JSON.stringify(o));
           const due = new Date(Date.now() + 30 * 864e5).toISOString();
           const left = [];
-          for (const n of [9, 10]) {
+          for (const n of [20]) {
             const assets = Array.from({ length: n }, (_, i) => ({ image: { url: `https://teamqno.work/og/guide.png?probe=${i + 1}` } }));
             const input = { text: `Probe scheduled with ${n} pictures (30 days out, deleted right away)`, channelId: process.env.BUFFER_CHANNEL_ID, schedulingType: "automatic", mode: "customScheduled", dueAt: due, assets };
             let c;
@@ -49,10 +50,14 @@ jobs:
             log({ scheduled: n, http: c.status, id: id ?? null, errors: c.body?.errors ?? null, message: c.body?.data?.createPost?.message ?? null });
             if (!id) continue;
             try {
-              await new Promise((done) => setTimeout(done, 20000)); // the pictures are stored after the create
-              const p = await gql(READ, { input: { id } });
-              const post = p.body?.data?.post;
-              log({ read: n, status: post?.status ?? null, pictures: post?.assets?.length ?? null, assets: post?.assets ?? null, errors: p.body?.errors ?? null });
+              for (let t = 1; t <= 3; t++) {
+                await new Promise((done) => setTimeout(done, 20000)); // the pictures are stored after the create
+                const p = await gql(READ, { input: { id } });
+                const post = p.body?.data?.post;
+                const ready = (post?.assets ?? []).filter((a) => a.status === "ready").length;
+                log({ read: n, attempt: t, status: post?.status ?? null, pictures: post?.assets?.length ?? null, ready, assets: post?.assets ?? null, errors: p.body?.errors ?? null });
+                if (ready === n) break;
+              }
             } catch (e) {
               log({ read: n, failed: String(e) });
             } finally {
