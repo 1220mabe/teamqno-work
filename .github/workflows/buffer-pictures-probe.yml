@@ -1,7 +1,8 @@
 name: Buffer pictures probe
 
-# Asks Buffer whether one X post may carry more than 4 pictures. It creates ONE DRAFT per picture count (5, 6, 8) with
-# saveToDraft, so nothing is scheduled or published, then deletes each draft it made. Run by hand only (Issue #650).
+# Asks Buffer whether one X post may carry 9 or 10 pictures (5 and 8 passed on 2026-11-30). For each count it schedules
+# one post 30 days out, reads back its status and the pictures it kept, and deletes it at once, so nothing is published.
+# A post it cannot delete fails the run and prints its id: delete it by hand in Buffer. Run by hand only (Issue #706).
 on:
   workflow_dispatch:
 
@@ -19,34 +20,54 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - name: Create and delete probe drafts
+      - name: Schedule, read back and delete probe posts
         run: |
           cat > probe.mjs <<'JS'
           const URL_ = "https://api.buffer.com";
           const H = { "content-type": "application/json", authorization: `Bearer ${process.env.BUFFER_TOKEN}` };
           const gql = async (query, variables) => {
-            const r = await fetch(URL_, { method: "POST", headers: H, body: JSON.stringify({ query, variables }) });
+            const r = await fetch(URL_, { method: "POST", headers: H, body: JSON.stringify({ query, variables }), signal: AbortSignal.timeout(30000) });
             return { status: r.status, body: await r.json().catch(() => null) };
           };
           const CREATE = `mutation C($input: CreatePostInput!) { createPost(input: $input) { ... on PostActionSuccess { post { id } } ... on MutationError { message } } }`;
+          const READ = `query P($input: PostInput!) { post(input: $input) { status assets { status type } } }`;
           const DELETE = `mutation D($input: DeletePostInput!) { deletePost(input: $input) { __typename ... on MutationError { message } } }`;
+          const log = (o) => console.log(JSON.stringify(o));
           const due = new Date(Date.now() + 30 * 864e5).toISOString();
-          for (const n of [5, 8]) {
-            // Scheduled 30 days out (a draft may skip the limits): created, read back for its status, deleted at once.
+          const left = [];
+          for (const n of [9, 10]) {
             const assets = Array.from({ length: n }, (_, i) => ({ image: { url: `https://teamqno.work/og/guide.png?probe=${i + 1}` } }));
             const input = { text: `Probe scheduled with ${n} pictures (30 days out, deleted right away)`, channelId: process.env.BUFFER_CHANNEL_ID, schedulingType: "automatic", mode: "customScheduled", dueAt: due, assets };
-            const c = await gql(CREATE, { input });
+            let c;
+            try {
+              c = await gql(CREATE, { input });
+            } catch (e) {
+              console.error(`No answer to the create for ${n} pictures (${e}). Check Buffer for a post due ${due} and delete it.`);
+              process.exit(1);
+            }
             const id = c.body?.data?.createPost?.post?.id;
-            console.log(JSON.stringify({ scheduled: n, http: c.status, id: id ?? null, errors: c.body?.errors ?? null, message: c.body?.data?.createPost?.message ?? null }));
-            if (id) console.log(JSON.stringify({ deleted: id, result: (await gql(DELETE, { input: { id } })).body }));
+            log({ scheduled: n, http: c.status, id: id ?? null, errors: c.body?.errors ?? null, message: c.body?.data?.createPost?.message ?? null });
+            if (!id) continue;
+            try {
+              await new Promise((done) => setTimeout(done, 20000)); // the pictures are stored after the create
+              const p = await gql(READ, { input: { id } });
+              const post = p.body?.data?.post;
+              log({ read: n, status: post?.status ?? null, pictures: post?.assets?.length ?? null, assets: post?.assets ?? null, errors: p.body?.errors ?? null });
+            } catch (e) {
+              log({ read: n, failed: String(e) });
+            } finally {
+              let gone = false;
+              for (let t = 0; t < 3 && !gone; t++) {
+                const d = await gql(DELETE, { input: { id } }).catch((e) => ({ body: { failed: String(e) } }));
+                log({ deleted: id, result: d.body });
+                gone = d.body?.data?.deletePost?.__typename === "DeletePostSuccess";
+              }
+              if (!gone) left.push(id);
+            }
           }
-          for (const n of [4, 5]) {
-            const assets = Array.from({ length: n }, (_, i) => ({ image: { url: `https://teamqno.work/og/guide.png?probe=${i + 1}` } }));
-            const input = { text: `Probe draft with ${n} pictures (not published, deleted right away)`, channelId: process.env.BUFFER_CHANNEL_ID, schedulingType: "automatic", mode: "addToQueue", saveToDraft: true, assets };
-            const c = await gql(CREATE, { input });
-            const id = c.body?.data?.createPost?.post?.id;
-            console.log(JSON.stringify({ pictures: n, http: c.status, id: id ?? null, errors: c.body?.errors ?? null, message: c.body?.data?.createPost?.message ?? null }));
-            if (id) console.log(JSON.stringify({ deleted: id, result: (await gql(DELETE, { input: { id } })).body }));
+          if (left.length) {
+            console.error(`NOT DELETED, delete by hand in Buffer: ${left.join(", ")}`);
+            process.exit(1);
           }
           JS
           node probe.mjs
