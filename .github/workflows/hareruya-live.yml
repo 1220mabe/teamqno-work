@@ -1,11 +1,11 @@
 name: Hareruya live
 
-# Three times a day: read new Hareruya deck pages and result pages (at most 300 requests a run, 6 s or more apart, each page
-# once, the recent window only; rules in docs/LEGAL_AND_ASSETS.md, Hareruya row) and commit the small store in
-# data/hareruya. The deploy that runs every two hours reads that store and makes no Hareruya request, so this job (about
-# 30 minutes when there is work) can never slow or block a deploy. A 403, 429, captcha or bot check ends the run with no
-# retry; the store records it and the deploy flags the source stale. Timed to finish, normally, before the 06:20, 14:20
-# and 22:20 deploys (a longer run is picked up by the next one).
+# Three times a day: read new Hareruya deck pages and result pages (bounded by HARERUYA_RUN_MINUTES, 180 minutes, 6 s or
+# more apart, each page once, the recent window only; rules in docs/LEGAL_AND_ASSETS.md, Hareruya row) and commit the small
+# store in data/hareruya. The deploy that runs every two hours reads that store and makes no Hareruya request, so this job
+# (up to about 3 hours when there is work) can never slow or block a deploy. A 403, 429, captcha or bot check ends the run with no
+# retry; the store records it and the deploy flags the source stale. A run now takes up to about three hours, so its store
+# reaches the next deploys but one (a longer run is picked up by the next one).
 # See docs/DEPLOY.md, Per-source fallback.
 on:
   schedule:
@@ -21,7 +21,7 @@ concurrency:
 jobs:
   read:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 195
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -31,6 +31,8 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - name: Read new Hareruya pages (a refusal keeps the last store)
         working-directory: pipeline
+        env:
+          HARERUYA_RUN_MINUTES: "180" # owner 2026-12-02; the job's timeout leaves 15 minutes to save and push
         run: |
           uv sync --locked -q
           # The log is public and the code is private: print only the job's own lines (counts and event names, never a
