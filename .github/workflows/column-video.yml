@@ -36,7 +36,7 @@ jobs:
         run: python3 video/scripts/upload.py promote
       - name: Pick the newest daily column without a film
         id: pick
-        run: echo "slug=$(python3 video/scripts/upload.py pending)" >> "$GITHUB_OUTPUT"
+        run: echo "slug=$(python3 video/scripts/upload.py pending ${{ vars.COLUMN_SHORTS == 'true' && '--shorts' || '' }})" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
         if: steps.pick.outputs.slug != ''
         with:
