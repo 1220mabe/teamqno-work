@@ -1,15 +1,18 @@
 name: Hareruya live
 
-# Three times a day: read new Hareruya deck pages and result pages (bounded by HARERUYA_RUN_MINUTES, 180 minutes, 6 s or
+# Six times a day, every four hours (owner 2026-12-06: fresher and fuller, with no more load; three 180-minute runs became six
+# 90-minute runs, the same daily time ceiling of 540 minutes (a ceiling only), and GitHub drops or delays scheduled runs, so about two of the former
+# three ran; the reader also caps each UTC day's requests at the realized daily mean of the three-run schedule, shared by
+# the day's runs, asks result pages in at most two runs a day and sends nothing more that day after a real block): read new Hareruya deck pages and result pages (bounded by HARERUYA_RUN_MINUTES, 90 minutes, 6 s or
 # more apart, each page once, the recent window only; rules in docs/LEGAL_AND_ASSETS.md, Hareruya row) and commit the small
 # store in data/hareruya. The deploy that runs every two hours reads that store and makes no Hareruya request, so this job
-# (up to about 3 hours when there is work) can never slow or block a deploy. A 403, 429, captcha or bot check ends the run with no
-# retry; the store records it and the deploy flags the source stale. A run now takes up to about three hours, so its store
-# reaches the next deploys but one (a longer run is picked up by the next one).
+# (up to about 90 minutes when there is work) can never slow or block a deploy. A 403, 429, captcha or bot check ends the run with no
+# retry; the store records it and the deploy flags the source stale. A run takes up to about 90 minutes, so its store
+# reaches the next deploy or the one after it.
 # See docs/DEPLOY.md, Per-source fallback.
 on:
   schedule:
-    - cron: "45 5,13,21 * * *"
+    - cron: "45 1,5,9,13,17,21 * * *"
   workflow_dispatch:
 
 permissions: {} # the checkout and the push use the deploy key; nothing here needs the workflow token
@@ -21,7 +24,7 @@ concurrency:
 jobs:
   read:
     runs-on: ubuntu-latest
-    timeout-minutes: 195
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -32,7 +35,7 @@ jobs:
       - name: Read new Hareruya pages (a refusal keeps the last store)
         working-directory: pipeline
         env:
-          HARERUYA_RUN_MINUTES: "180" # owner 2026-12-02; the job's timeout leaves 15 minutes to save and push
+          HARERUYA_RUN_MINUTES: "90" # owner 2026-12-06: six runs of 90 minutes, the daily 540 minutes unchanged (was three of 180, 2026-12-02); the timeout leaves 15 minutes to save and push
         run: |
           uv sync --locked -q
           # The log is public and the code is private: print only the job's own lines (counts and event names, never a
