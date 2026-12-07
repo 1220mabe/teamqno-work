@@ -1,7 +1,8 @@
 name: CI
 # The backup schedule (apps/ci-dispatch) starts runs with as_schedule; their own title keeps them out of the manual-deploy
-# count in scripts/deploy-guard.sh.
-run-name: ${{ inputs.as_schedule == true && 'CI (backup schedule)' || 'CI' }}
+# count in scripts/deploy-guard.sh. A candidate run (input `ref`, scripts/push-main.sh) is titled "CI (candidate <sha>)":
+# the deploy guard, the backup schedule, CI health and the jobs that download the last deploy's data all skip that title.
+run-name: ${{ inputs.ref && format('CI (candidate {0})', inputs.ref) || inputs.as_schedule == true && 'CI (backup schedule)' || 'CI' }}
 
 # This file lives in the public runner repo; the code it builds is checked out from the private source repo with a deploy
 # key. Only the owner can start it: a schedule or a manual run, never a pull request, an issue or another workflow, so
@@ -35,17 +36,23 @@ on:
         description: "Rehearse the fallback path: build the last tested commit with fresh data as if main failed, then deploy nothing and post nothing"
         type: boolean
         default: false
+      ref:
+        description: "Candidate: the full 40-character sha of a commit pushed to a candidate branch. Runs the tests only (no data, no deploy, no posting); scripts/push-main.sh moves main to it on green"
+        type: string
+        default: ""
 
 permissions: {}
 
-# One run at a time: a deploy must not overlap another, and a scheduled run waits for a manual one.
+# One run at a time: a deploy must not overlap another, and a scheduled run waits for a manual one. A candidate deploys
+# nothing, so it gets a group of its own: in `ci` it could replace a waiting deploy run, or be replaced by one.
 concurrency:
-  group: ci
+  group: ${{ inputs.ref && format('ci-candidate-{0}', inputs.ref) || 'ci' }}
   cancel-in-progress: false
 
 jobs:
-  # Which commit this run is about (the newest of the source repo's main), whether its tests already passed, and the
-  # newest earlier commit of main that passed them (the fallback the `verdict` job ships when this one fails).
+  # Which commit this run is about (the newest of the source repo's main, or the candidate named by `ref`), whether its
+  # tests already passed, and the newest earlier commit of main that passed them (the fallback the `verdict` job ships
+  # when this one fails; a candidate has none). `candidate` is the one switch every deploying job checks.
   ref:
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -55,6 +62,8 @@ jobs:
       sha: ${{ steps.out.outputs.sha }}
       tested: ${{ steps.out.outputs.tested }}
       fallback: ${{ steps.out.outputs.fallback }}
+      candidate: ${{ steps.mode.outputs.candidate }}
+      promote: ${{ steps.out.outputs.promote }}
       discord: ${{ steps.flags.outputs.discord }}
       x: ${{ steps.flags.outputs.x }}
       buffer: ${{ steps.flags.outputs.buffer }}
@@ -81,13 +90,23 @@ jobs:
           [ -n "$X_API_KEY" ] && [ -n "$X_API_SECRET" ] && [ -n "$X_ACCESS_TOKEN" ] && [ -n "$X_ACCESS_SECRET" ] && echo "x=true" >> "$GITHUB_OUTPUT" || true
           [ -n "$BUFFER_TOKEN" ] && [ -n "$BUFFER_CHANNEL_ID" ] && echo "buffer=true" >> "$GITHUB_OUTPUT" || true
           { [ -n "$BSKY_HANDLE" ] && [ -n "$BSKY_APP_PASSWORD" ]; } || { [ -n "$MASTODON_INSTANCE" ] && [ -n "$MASTODON_TOKEN" ]; } || [ -n "$THREADS_TOKEN" ] || [ -n "$INSTAGRAM_TOKEN" ] && echo "social=true" >> "$GITHUB_OUTPUT" || true
-      - name: Newest commit of the source repo
+      # A candidate names one exact commit (a full sha, nothing else), so its verdict belongs to that commit alone.
+      - name: Main or a candidate
+        id: mode
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [ -z "$REF" ]; then echo "candidate=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full 40-character commit sha"; exit 1; }
+          echo "candidate=true" >> "$GITHUB_OUTPUT"
+          echo "candidate $REF: tests only, no data built, nothing deployed or posted" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Newest commit of the source repo, or the candidate
         id: pick
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: 1220mabe/sideboard-sage
           ssh-key: ${{ secrets.SOURCE_KEY }}
-          ref: main
+          ref: ${{ steps.mode.outputs.candidate == 'true' && inputs.ref || 'main' }}
           sparse-checkout: Makefile
           # Recent history (commits and trees only), so the fallback below can be checked to be an ancestor of main.
           fetch-depth: 200
@@ -105,26 +124,43 @@ jobs:
           path: .tested
           key: tested-${{ steps.sha.outputs.sha }}
           restore-keys: tested-
+      # A green candidate is marked `cand-<sha>`, never `tested-`: the newest `tested-` key is the fallback, and a candidate
+      # that never reached main (main moved first) would then leave a failing main with no fallback at all. When main
+      # reaches a passed candidate, its tests are not run again and `mark` saves the `tested-` key for it (`promote`).
+      - id: passed-candidate
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .tested
+          key: cand-${{ steps.sha.outputs.sha }}
+          lookup-only: true
       - id: out
         env:
           SHA: ${{ steps.sha.outputs.sha }}
+          WANT: ${{ inputs.ref }}
+          CANDIDATE: ${{ steps.mode.outputs.candidate }}
           HIT: ${{ steps.tested.outputs.cache-hit }}
+          CAND_HIT: ${{ steps.passed-candidate.outputs.cache-hit }}
           MATCHED: ${{ steps.tested.outputs.cache-matched-key }}
           # A commit outside the fetched history is "not an ancestor", never a fetch (the key is gone by now anyway).
           GIT_NO_LAZY_FETCH: "1"
         run: |
+          if [ "$CANDIDATE" = true ] && [ "$SHA" != "$WANT" ]; then echo "::error::checked out $SHA, not the candidate $WANT"; exit 1; fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          [ "$HIT" = "true" ] && echo "tested=true" >> "$GITHUB_OUTPUT" || echo "tested=false" >> "$GITHUB_OUTPUT"
+          tested=false; promote=false
+          if [ "$HIT" = "true" ]; then tested=true
+          elif [ "$CAND_HIT" = "true" ]; then tested=true; [ "$CANDIDATE" = true ] || promote=true
+          fi
+          { echo "tested=$tested"; echo "promote=$promote"; } >> "$GITHUB_OUTPUT"
           # The fallback must be a full sha and this commit (tested: only a force_fallback rehearsal uses it) or an
           # ancestor of it (still on main after a force-push or a revert, within the fetched history). Anything else
-          # means no fallback: a failing main then ships nothing.
+          # means no fallback: a failing main then ships nothing. A candidate deploys nothing, so it has none.
           fallback=""
-          cand="${MATCHED#tested-}"
-          if [[ "$cand" =~ ^[0-9a-f]{40}$ ]] && { [ "$cand" = "$SHA" ] || git merge-base --is-ancestor "$cand" "$SHA" 2>/dev/null; }; then
-            fallback="$cand"
+          prev="${MATCHED#tested-}"
+          if [ "$CANDIDATE" != true ] && [[ "$prev" =~ ^[0-9a-f]{40}$ ]] && { [ "$prev" = "$SHA" ] || git merge-base --is-ancestor "$prev" "$SHA" 2>/dev/null; }; then
+            fallback="$prev"
           fi
           echo "fallback=$fallback" >> "$GITHUB_OUTPUT"
-          echo "commit $SHA tested=$HIT fallback=${fallback:-none}"
+          echo "commit $SHA tested=$tested promote=$promote candidate=$CANDIDATE fallback=${fallback:-none}"
   # Fast checks, in parallel with the browser tests below.
   web-unit:
     needs: [ref]
@@ -231,7 +267,9 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # A candidate only reads this cache: the store is at its size cap, and a saved entry per candidate would push the
+      # `tested-` fallback keys out (Issue #763).
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/web/.next/cache
           key: next-${{ hashFiles('apps/web/pnpm-lock.yaml') }}-${{ hashFiles('apps/web/src/**') }}
@@ -243,6 +281,11 @@ jobs:
           NEXT_PUBLIC_SYNC_ENABLED: ${{ vars.SYNC_ENABLED }}
           # Service worker kill switch (docs/DEPLOY.md, "Service worker"): the repository variable SW_OFF=1 ships a worker that removes itself.
           NEXT_PUBLIC_SW_OFF: ${{ vars.SW_OFF }}
+      - if: ${{ needs.ref.outputs.candidate != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/web/.next/cache
+          key: next-${{ hashFiles('apps/web/pnpm-lock.yaml') }}-${{ hashFiles('apps/web/src/**') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.SITE_ARTIFACT }}
@@ -328,6 +371,7 @@ jobs:
   # newest earlier commit that passed (`ref`), rebuilt by the *-fallback jobs, so a failing main still refreshes the
   # data with tested code. Neither: nothing deploys. A new test job must be added to `needs` and to the check below.
   # force_fallback (manual) takes the fallback path as a rehearsal: everything is built, nothing is uploaded or posted.
+  # A candidate only records whether it passed: it ships nothing by either path.
   verdict:
     needs: [ref, web-unit, sync-unit, sync-e2e, web-e2e, pipeline]
     if: ${{ !cancelled() && needs.ref.result == 'success' }}
@@ -345,11 +389,14 @@ jobs:
           TESTED: ${{ needs.ref.outputs.tested }}
           FALLBACK: ${{ needs.ref.outputs.fallback }}
           FORCE: ${{ inputs.force_fallback == true }}
+          CANDIDATE: ${{ needs.ref.outputs.candidate }}
           RESULTS: ${{ needs.web-unit.result }} ${{ needs.sync-unit.result }} ${{ needs.sync-e2e.result }} ${{ needs.web-e2e.result }} ${{ needs.pipeline.result }}
         run: |
           passed=false; rehearsal=false; ship=""; via=""
           [ "$TESTED" != true ] && [ "$RESULTS" = "success success success success success" ] && passed=true
-          if [ "$FORCE" = true ]; then
+          if [ "$CANDIDATE" = true ]; then
+            :
+          elif [ "$FORCE" = true ]; then
             rehearsal=true
             [ -n "$FALLBACK" ] && { ship="$FALLBACK"; via=fallback; }
           elif [ "$TESTED" = true ] || [ "$passed" = true ]; then ship="$SHA"; via=head
@@ -362,7 +409,7 @@ jobs:
   site-fallback:
     needs: [ref, verdict]
     # !cancelled(): success() would also look at the failed test jobs behind `verdict`.
-    if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' }}
+    if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
     env:
       COMMIT: ${{ needs.verdict.outputs.ship }}
@@ -377,7 +424,7 @@ jobs:
   # commit; COMMIT, API_ARTIFACT and RUN_KEY tell them apart (RUN_KEY keeps their cache keys apart).
   data:
     needs: [ref]
-    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    if: ${{ vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
     # Recent runs took 25 s to 12 min; a stuck run must not hold the runner for GitHub's 6 h default.
     timeout-minutes: 30
@@ -562,7 +609,7 @@ jobs:
   # `pages-fallback` runs the same steps (YAML anchor) for the fallback commit.
   pages:
     needs: [ref, site, data]
-    if: ${{ !cancelled() && needs.site.result == 'success' && needs.data.result == 'success' && needs.data.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.site.result == 'success' && needs.data.result == 'success' && needs.data.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -669,7 +716,7 @@ jobs:
   # them is rebuilt with fresh data, after the verdict (only on a failing main, so the head path keeps its speed).
   data-fallback:
     needs: [ref, verdict]
-    if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' && vars.DEPLOY_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
     env:
       COMMIT: ${{ needs.verdict.outputs.ship }}
@@ -681,7 +728,7 @@ jobs:
 
   pages-fallback:
     needs: [ref, verdict, site-fallback, data-fallback]
-    if: ${{ !cancelled() && needs.verdict.outputs.via == 'fallback' && needs.site-fallback.result == 'success' && needs.data-fallback.result == 'success' && needs.data-fallback.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.verdict.outputs.via == 'fallback' && needs.site-fallback.result == 'success' && needs.data-fallback.result == 'success' && needs.data-fallback.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -703,7 +750,7 @@ jobs:
     # every test now. Fallback path: the pages of the newest earlier commit that passed. Nothing else is ever uploaded,
     # and failed tests of the newest commit still fail the run and alert. A run whose data did not change skips the
     # pages job, and with it this one (Issue #310). A force_fallback rehearsal runs this job without uploading or posting.
-    if: ${{ !cancelled() && needs.verdict.result == 'success' && vars.DEPLOY_ENABLED == 'true' && (needs.verdict.outputs.via == 'head' && needs.verdict.outputs.ship == needs.ref.outputs.sha && needs.pages.result == 'success' || needs.verdict.outputs.via == 'fallback' && needs.pages-fallback.result == 'success') }}
+    if: ${{ !cancelled() && needs.verdict.result == 'success' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' && (needs.verdict.outputs.via == 'head' && needs.verdict.outputs.ship == needs.ref.outputs.sha && needs.pages.result == 'success' || needs.verdict.outputs.via == 'fallback' && needs.pages-fallback.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -973,24 +1020,26 @@ jobs:
           path: social-ledger
           key: social-ledger-${{ github.run_id }}
 
-  # Remembers that every test passed for this commit, so the next runs skip them (and can fall back to it).
+  # Remembers that every test passed for this commit, so the next runs skip them (and can fall back to it). A candidate
+  # is remembered as `cand-<sha>` (`ref` says why); main reaching a passed candidate saves its `tested-` key here.
   mark:
     needs: [ref, verdict]
-    if: ${{ !cancelled() && needs.verdict.outputs.passed == 'true' }}
+    if: ${{ !cancelled() && (needs.verdict.outputs.passed == 'true' || needs.ref.outputs.promote == 'true' && needs.verdict.outputs.via == 'head') }}
     runs-on: ubuntu-latest
     steps:
       - run: mkdir .tested && echo ok > .tested/ok
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .tested
-          key: tested-${{ needs.ref.outputs.sha }}
+          key: ${{ needs.ref.outputs.candidate == 'true' && 'cand' || 'tested' }}-${{ needs.ref.outputs.sha }}
 
   # A failed run must not go unnoticed: a Discord message with the run link (a public Issue would show the failure to
   # everyone). GitHub also emails the owner about a failed scheduled run. failure() covers every job before these, so
-  # failed tests on main alert on every run, even when the fallback commit was deployed.
+  # failed tests on main alert on every run, even when the fallback commit was deployed. A red candidate is the gate
+  # working (main did not move): scripts/push-main.sh reports it to whoever pushed, so it does not alert here.
   alert:
     needs: [ref, verdict, data, site, data-fallback, site-fallback, deploy, mark]
-    if: ${{ failure() && needs.ref.outputs.discord == 'true' }}
+    if: ${{ failure() && needs.ref.outputs.discord == 'true' && !inputs.ref }}
     runs-on: ubuntu-latest
     steps:
       - env:

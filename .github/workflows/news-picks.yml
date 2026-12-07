@@ -69,7 +69,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(gh run list --workflow ci.yml --branch main --status success --limit 10 --json databaseId -q '.[0].databaseId')
+          # A candidate run (title "CI (candidate <sha>)") tests only and has no data to download.
+          run=$(gh run list --workflow ci.yml --branch main --status success --limit 20 --json databaseId,displayTitle -q '[.[] | select(.displayTitle | startswith("CI (candidate") | not)][0].databaseId')
           gh run download "$run" --name api --dir api-data
       - name: Helper that commits data/ai, retrying on a moved main, and fails loudly
         if: ${{ steps.gate.outputs.skip != 'true' }}

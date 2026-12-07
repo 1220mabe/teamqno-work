@@ -33,7 +33,8 @@ jobs:
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Get the data of the latest successful deploy
         run: |
-          run=$(gh run list --workflow ci.yml --branch main --status success --limit 10 --json databaseId,conclusion -q '.[0].databaseId')
+          # A candidate run (title "CI (candidate <sha>)") tests only and has no data to download.
+          run=$(gh run list --workflow ci.yml --branch main --status success --limit 20 --json databaseId,displayTitle -q '[.[] | select(.displayTitle | startswith("CI (candidate") | not)][0].databaseId')
           gh run download "$run" --name api --dir api-data
           ls api-data | head
       - name: Pretend nothing was announced yet
