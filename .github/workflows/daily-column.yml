@@ -35,8 +35,9 @@ jobs:
         env:
           TOPDECK_API_KEY: ${{ secrets.TOPDECK_API_KEY }}
           SPICERACK_API_KEY: ${{ secrets.SPICERACK_API_KEY }}
-          # Issue #467: off | shadow | publish. shadow publishes the template and keeps the draft for the blind read
-          # below; publish only after the owner's read (docs/PLAN.md). Any failure leaves the template.
+          # Issue #467, #723: off | shadow | publish. shadow keeps the whole-column draft for the blind read below and
+          # publishes nothing the gates refuse; publish writes only a draft that passes every gate (G1 to G10) and never
+          # the template in its place (docs/specs/daily-column.md). Any failure writes nothing.
           COLUMN_DRAFTING: shadow
           COLUMN_DRAFT_PROVIDER: workersai
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
@@ -44,7 +45,7 @@ jobs:
         run: |
           uv sync --locked
           uv run python -m sideboard_sage_pipeline cards
-          uv run python -m sideboard_sage_pipeline daily-column --fetch | tee "$RUNNER_TEMP/column.log"
+          uv run python -m sideboard_sage_pipeline daily-column --fetch --column | tee "$RUNNER_TEMP/column.log"
           slug=$(sed -n 's/^daily-column: wrote \([a-z0-9-]*\) .*/\1/p' "$RUNNER_TEMP/column.log")
           echo "slug=$slug" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
@@ -66,7 +67,7 @@ jobs:
         run: |
           drop() { rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"; git checkout -- content/articles/card-images.json; echo "::warning::daily column $SLUG dropped: $1"; }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile || { drop "install failed"; exit 0; }
-          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/columnVoice.test.ts src/lib/columnGates.test.ts src/lib/articles.test.ts || { drop "a column test failed"; exit 0; }
+          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/columnVoice.test.ts src/lib/columnGates.test.ts src/lib/columnQuality.test.ts src/lib/articles.test.ts || { drop "a column test failed"; exit 0; }
           # The drawn thumbnail needs a browser and Scryfall; when either fails the generic image written by the generator stays.
           (bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright install --with-deps chromium && node scripts/column-thumbs.mjs "$SLUG") || echo "::warning::column thumbnails not drawn; the generic image stands in"
       - name: Send the shadow draft to the private Discord queue as a blind read (never the site)
