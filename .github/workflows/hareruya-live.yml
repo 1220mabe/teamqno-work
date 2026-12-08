@@ -10,12 +10,21 @@ name: Hareruya live
 # retry; the store records it and the deploy flags the source stale. A run takes up to about 90 minutes, so its store
 # reaches the next deploy or the one after it.
 # See docs/DEPLOY.md, Per-source fallback.
+# The run chain (Issue #767): GitHub started about two of the six scheduled runs a day, so a run that ends with pages left
+# makes sure the next slot brings a run: job `chain` waits until that slot's time and starts it (built; the reader keeps
+# it off until the owner enables it). The reader decides (`hareruya.chain_decision`:
+# never after a block or a refused page that UTC day, never past the day's runs (540 minutes over the run's 90) or its
+# 1,600 requests); this file only carries out a written "chain=yes". The cron stays as the fallback. A workflow_dispatch
+# made with the workflow token does start a run: https://docs.github.com/en/actions/concepts/security/github_token
+# ("workflow_dispatch and repository_dispatch events always create workflow runs"), and the concurrency group below keeps
+# at most one waiting run ("any existing pending job or workflow run in the same group is canceled and replaced",
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 on:
   schedule:
     - cron: "45 1,5,9,13,17,21 * * *"
   workflow_dispatch:
 
-permissions: {} # the checkout and the push use the deploy key; nothing here needs the workflow token
+permissions: {} # the checkout and the push use the deploy key; only the job `chain` gets the workflow token, to start the next run
 
 concurrency:
   group: hareruya-live
@@ -25,6 +34,9 @@ jobs:
   read:
     runs-on: ubuntu-latest
     timeout-minutes: 105
+    outputs:
+      chain: ${{ steps.read.outputs.chain }}
+      wait: ${{ steps.read.outputs.wait }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -33,6 +45,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - name: Read new Hareruya pages (a refusal keeps the last store)
+        id: read
         working-directory: pipeline
         env:
           HARERUYA_RUN_MINUTES: "90" # owner 2026-12-06: six runs of 90 minutes, the daily 540 minutes unchanged (was three of 180, 2026-12-02); the timeout leaves 15 minutes to save and push
@@ -42,9 +55,18 @@ jobs:
           # player name), never a stack trace.
           log="$RUNNER_TEMP/live.log"
           rc=0
-          uv run python -m sideboard_sage_pipeline hareruya-live >"$log" 2>&1 || rc=$?
-          grep -E '^Hareruya' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          HARERUYA_CHAIN_FILE="$RUNNER_TEMP/chain" uv run python -m sideboard_sage_pipeline hareruya-live >"$log" 2>&1 || rc=$?
+          grep -E '^(Hareruya|hareruya-weekend:)' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          grep -E '^hareruya-weekend: ' "$log" | head -n 1 | cut -c1-200 > "$RUNNER_TEMP/weekend" || true
           [ "$rc" -eq 0 ] || { echo "FAILED (exit $rc): hareruya-live"; exit "$rc"; }
+          # Only a decision written in full chains: "chain=yes" and a wait of 0 to 18,000 seconds; anything else is "no".
+          chain=no
+          wait=0
+          if grep -qx 'chain=yes' "$RUNNER_TEMP/chain" 2>/dev/null; then
+            w=$(grep -E '^wait=[0-9]{1,5}$' "$RUNNER_TEMP/chain" | head -n 1 | cut -d= -f2)
+            if [ -n "$w" ] && [ "$w" -le 18000 ]; then chain=yes; wait=$w; fi
+          fi
+          { echo "chain=$chain"; echo "wait=$wait"; } >> "$GITHUB_OUTPUT"
       - name: Commit the store
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
@@ -70,6 +92,16 @@ jobs:
           done
           rm -f "$RUNNER_TEMP/wkey"
           exit 1
+      - name: Tell Discord when a weekend is still below 90 percent held on Wednesday
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          grep -qx 'alarm=yes' "$RUNNER_TEMP/chain" 2>/dev/null || exit 0
+          # The reader's own summary line: dates, weekdays and counts only (any other line is dropped).
+          line=$(grep -E '^hareruya-weekend: [A-Za-z0-9 /:;(),.-]*$' "$RUNNER_TEMP/weekend" | head -n 1 || true)
+          MSG="**Hareruya live: a weekend is still below 90% held on Wednesday**"$'\n'"$line"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       - name: Tell Discord when the run failed
         if: failure()
         env:
@@ -78,3 +110,25 @@ jobs:
           [ -n "$HOOK" ] || exit 0
           MSG="**Hareruya live: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+
+  # Start the next run when the reader asked for it (Issue #767), only after the read job, its commit included, has
+  # succeeded: the committed ledger is what bounds the day's runs and requests. No checkout and no secret; the workflow
+  # token here may only start workflows of this repository, and this job starts only this one, on the ref this run ran on (the default branch for the cron and for a chained run).
+  chain:
+    needs: read
+    if: needs.read.outputs.chain == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 310 # the wait (at most 300 minutes) and the start
+    permissions:
+      actions: write
+    steps:
+      - name: Wait for the next slot, then start its run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT: ${{ needs.read.outputs.wait }}
+        run: |
+          case "$WAIT" in ''|*[!0-9]*) echo "no valid wait; no chained run"; exit 0;; esac
+          [ "$WAIT" -le 18000 ] || { echo "wait too long; no chained run"; exit 0; }
+          sleep "$WAIT"
+          gh workflow run hareruya-live.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          echo "Hareruya chain: the next run was started"

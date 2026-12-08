@@ -1,10 +1,14 @@
 name: Column film
 
-# Daily, after the daily column (Issue #505, docs/SPEC-column-video.md): render the newest column's film in English and
-# Japanese, 16:9 and 9:16, keep the files as this run's artifact, and upload the 16:9 films to YouTube private with
-# YouTube's own scheduled publish at the next 20:00 JST (fully automatic, owner 2026-11-01), set up with tags, thumbnail,
-# captions and playlist (Issue #537). A later run sees a film public and puts it on the column page (video/scripts/upload.py
-# promote). Without the three YOUTUBE_* secrets the upload steps print a notice and do nothing. Never blocks a deploy.
+# Daily, after the daily column (Issue #505, #724, docs/SPEC-column-video.md): every daily column of the last 30 days
+# gets four films, the long film (16:9) and the Short (9:16) in English and Japanese, and none is left unpublished
+# (owner 2026-12-08). Each run first checks every upload not yet seen public (Shorts too) and schedules again any held
+# private; then video/scripts/coverage.py names the films still owed, newest column first (not tried yet, refused or
+# failed with tries left, quota); they are rendered within a time budget, uploaded private with YouTube's own
+# scheduled publish at the next 20:00 JST and set up with thumbnail, tags, captions and playlist. The last step prints
+# "film-coverage: N columns unpublished" and turns the run red while a column older than 3 days still has a film not
+# public; the deploy never waits for this workflow. Without the three YOUTUBE_* secrets the upload steps print a notice
+# and do nothing.
 on:
   schedule:
     - cron: "40 4 * * *"
@@ -19,7 +23,7 @@ concurrency:
 jobs:
   film:
     runs-on: ubuntu-latest
-    timeout-minutes: 120 # four films (about 10 min each on a laptop) plus about 400 MB of fonts and voices
+    timeout-minutes: 150 # setup (about 15 min), films started within the 75-minute budget, the last one finishing, uploads
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -27,68 +31,63 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_KEY }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-      - name: Put the films now public on their column pages
-        continue-on-error: true # a YouTube hiccup here never stops today's film
+      - name: Check the uploads, schedule the held ones, put the public films on their column pages
+        continue-on-error: true # a YouTube hiccup here never stops today's films
         env:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: python3 video/scripts/upload.py promote
-      - name: Pick the newest daily column without a film
+      - name: The films still owed, newest column first
         id: pick
-        run: echo "slug=$(python3 video/scripts/upload.py pending ${{ vars.COLUMN_SHORTS == 'true' && '--shorts' || '' }})" >> "$GITHUB_OUTPUT"
+        run: |
+          python3 video/scripts/coverage.py --todo --max 8 > "$RUNNER_TEMP/todo.tsv"  # film-queue.sh renders at most 3 of them
+          cat "$RUNNER_TEMP/todo.tsv"
+          if [ -s "$RUNNER_TEMP/todo.tsv" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; fi
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-        if: steps.pick.outputs.slug != ''
+        if: steps.pick.outputs.any == 'true'
         with:
           package_json_file: apps/web/package.json
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
-        if: steps.pick.outputs.slug != ''
+        if: steps.pick.outputs.any == 'true'
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Fonts, voices and a browser for the stills
         id: setup
-        if: steps.pick.outputs.slug != ''
+        if: steps.pick.outputs.any == 'true'
         run: |
           (cd apps/web && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright install --with-deps chromium)
           bash video/scripts/film-setup.sh | tee "$RUNNER_TEMP/setup.log"
           if grep -qx 'ja=yes' "$RUNNER_TEMP/setup.log"; then echo "locs=en ja" >> "$GITHUB_OUTPUT"; else echo "locs=en" >> "$GITHUB_OUTPUT"; fi
-      - name: Render the films (a shape that fails a check is left out)
-        if: steps.pick.outputs.slug != ''
+      - name: Render the films (a film that fails a check is left out with its reason)
+        if: steps.pick.outputs.any == 'true'
         env:
-          SLUG: ${{ steps.pick.outputs.slug }}
           LOCS: ${{ steps.setup.outputs.locs }}
-        run: bash video/scripts/column-film.sh "$SLUG"
+          BUDGET_MIN: "75"
+          MAX_COLUMNS: "3" # about 12 films: 6,600-7,800 of the 10,000 set-up units a day
+        run: bash video/scripts/film-queue.sh "$RUNNER_TEMP/todo.tsv" "$RUNNER_TEMP/rendered.tsv"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.pick.outputs.slug != ''
+        if: steps.pick.outputs.any == 'true'
         with:
-          name: column-film-${{ steps.pick.outputs.slug }}
+          name: column-films-${{ github.run_id }}
           path: |
-            video/renders/column-*-${{ steps.pick.outputs.slug }}-*.mp4
-            video/renders/column-*-${{ steps.pick.outputs.slug }}-*.jpg
-            video/renders/column-*-${{ steps.pick.outputs.slug }}.vtt
-            video/renders/column-*-${{ steps.pick.outputs.slug }}.srt
-            video/renders/column-*-${{ steps.pick.outputs.slug }}-short.vtt
-            video/renders/column-*-${{ steps.pick.outputs.slug }}-short.srt
+            video/renders/column-*.mp4
+            video/renders/column-*.jpg
+            video/renders/column-*.vtt
+            video/renders/column-*.srt
           retention-days: 14
           if-no-files-found: ignore
-      - name: Upload the 16:9 films, private and scheduled for 20:00 JST
-        if: steps.pick.outputs.slug != ''
+      - name: Upload the films, private and scheduled for 20:00 JST
+        if: steps.pick.outputs.any == 'true'
         env:
-          SLUG: ${{ steps.pick.outputs.slug }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-        run: python3 video/scripts/upload.py draft "$SLUG"
-      - name: Upload the 9:16 Short, private and scheduled (only while the repository variable COLUMN_SHORTS is true)
-        if: steps.pick.outputs.slug != '' && vars.COLUMN_SHORTS == 'true'
-        env:
-          SLUG: ${{ steps.pick.outputs.slug }}
-          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
-          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
-          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-        run: python3 video/scripts/upload.py draft "$SLUG" --shorts
+        run: |
+          [ -f "$RUNNER_TEMP/rendered.tsv" ] || exit 0
+          python3 video/scripts/upload.py drain "$RUNNER_TEMP/rendered.tsv"
       - name: Commit the upload record, posters and site entries
         if: ${{ !cancelled() }}
         env:
@@ -120,3 +119,19 @@ jobs:
           [ -n "$HOOK" ] || exit 0
           MSG="**Column film: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+      - name: Film coverage (red while a column older than 3 days has a film not public)
+        if: always()
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          rc=0
+          python3 video/scripts/coverage.py > "$RUNNER_TEMP/coverage.txt" || rc=$?
+          head -n -1 "$RUNNER_TEMP/coverage.txt"
+          last=$(tail -n 1 "$RUNNER_TEMP/coverage.txt")
+          if [ "$rc" != 0 ] && [ -n "$HOOK" ]; then
+            MSG="**Column film: films owed**"$'\n'"$last"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" > /dev/null || true
+          fi
+          [ "$rc" = 0 ] || echo "::error::$last"
+          echo "$last"
+          exit "$rc"
