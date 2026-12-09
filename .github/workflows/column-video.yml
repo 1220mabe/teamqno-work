@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "40 4 * * *"
   workflow_dispatch:
+    inputs:
+      hold:
+        description: "Video ids to take back to private with no publish time (space-separated; never deletes)"
+        required: false
+        default: ""
 
 permissions: {} # the checkout and the push use the deploy key; nothing here needs the workflow token
 
@@ -31,6 +36,14 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_KEY }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Hold the videos named by hand (private, no publish time)
+        if: ${{ inputs.hold != '' }}
+        env:
+          HOLD: ${{ inputs.hold }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python3 video/scripts/upload.py hold $HOLD # each id is checked against the video-id shape before use
       - name: Check the uploads, schedule the held ones, put the public films on their column pages
         continue-on-error: true # a YouTube hiccup here never stops today's films
         env:

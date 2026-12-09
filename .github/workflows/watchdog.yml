@@ -1,0 +1,71 @@
+name: Watchdog
+
+# Every two hours (Issue #773): GitHub drops or delays many scheduled runs, and a run can die on the runner. For each
+# watched workflow scripts/watchdog.mjs checks whether its newest slot went uncovered past a grace and then starts it
+# once, or re-runs only the failed jobs of a run that died of an infrastructure fault (never a check's refusal). At
+# most one recovery per workflow in 6 hours and two a UTC day, three a tick, never while a run is queued or running;
+# a recovery that fails is not tried again but named once a day on Discord. Never touched: Hareruya live, CI, News
+# picks (they post or follow their own rules). The ledger of recoveries and alerts lives in the Actions cache.
+# Rules and the inventory: docs/OPERATIONS.md, "Scheduled jobs and their recovery".
+on:
+  schedule:
+    - cron: "50 */2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start a workflow, re-run failed jobs, read the run lists
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            runner
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: watchdog-ledger.json
+          key: watchdog-ledger-${{ github.run_id }}
+          restore-keys: watchdog-ledger-
+      - name: Decide and recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/watchdog.mjs --repo "$GITHUB_REPOSITORY" --ledger watchdog-ledger.json --alerts watchdog-alerts.txt --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !cancelled() && hashFiles('watchdog-ledger.json') != '' }}
+        with:
+          path: watchdog-ledger.json
+          key: watchdog-ledger-${{ github.run_id }}
+      - name: Tell Discord what needs a person (once per workflow a day)
+        if: ${{ !cancelled() && hashFiles('watchdog-alerts.txt') != '' }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -s watchdog-alerts.txt ] || exit 0
+          [ -n "$HOOK" ] || { echo "watchdog: no Discord webhook, the alert stays in the summary only"; exit 0; }
+          MSG="**Watchdog: Needs a person**"$'\n'"$(sed 's/^/- /' watchdog-alerts.txt | head -c 1500)"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || echo "watchdog: the Discord alert was not delivered (the ledger marks it sent; it comes again tomorrow if still true)"
+      - name: Tell Discord when the run failed
+        if: failure()
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**Watchdog: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
