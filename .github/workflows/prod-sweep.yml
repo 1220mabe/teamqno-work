@@ -1,0 +1,49 @@
+name: Production sweep
+
+# Once a day: every address in the sitemaps robots.txt names is read the way an ad reviewer's crawler reads it (status
+# 200 with no redirect, no noindex, a canonical naming itself, a title of its own, written text over a floor, no unlisted
+# third-party host), plus robots.txt and ads.txt. One request every 0.25 s; a server error is asked once more. The domain answers 403 to the runner (bot
+# rules), so the pages are read from the pages.dev copy of the same deploy and checked against their domain addresses.
+# A failure sends one Discord message for that day's run; the next one comes with the next day's run, never in a loop.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/prod-sweep.mjs
+            apps/web/scripts/third-parties.mjs
+            apps/web/scripts/privacy-register.mjs
+            apps/web/scripts/depth-parity.mjs
+            apps/web/scripts/word-floors.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Sweep the sitemap
+        run: node scripts/prod-sweep.mjs --origin https://teamqno.work --mirror https://sideboard-sage.pages.dev --summary "$GITHUB_STEP_SUMMARY" --alerts alerts.txt
+      - name: Tell Discord when the sweep failed
+        if: failure()
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          fit() { awk -v max="$1" '!cut && n + length($0) + 1 <= max { n += length($0) + 1; print; next } { cut++ } END { if (cut) printf "(%d more line%s cut; the full text is in the run log)\n", cut, (cut == 1 ? "" : "s") }'; }
+          if [ -s alerts.txt ]; then body=$(fit 1500 < alerts.txt); else body="The sweep could not run (no sitemap, or the script stopped)."; fi
+          MSG="**Production sweep: Failed**"$'\n'"$body"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
