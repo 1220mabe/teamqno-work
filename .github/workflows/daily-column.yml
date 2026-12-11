@@ -38,7 +38,7 @@ jobs:
           # Issue #467, #723: off | shadow | publish. shadow keeps the whole-column draft for the blind read below and
           # publishes nothing the gates refuse; publish writes only a draft that passes every gate (G1 to G10) and never
           # the template in its place (docs/specs/daily-column.md). Any failure writes nothing.
-          COLUMN_DRAFTING: shadow
+          COLUMN_DRAFTING: publish
           COLUMN_DRAFT_PROVIDER: workersai
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
