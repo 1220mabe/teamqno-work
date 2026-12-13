@@ -58,18 +58,54 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
-      - name: Check the column against the writing and figure tests, and draw its thumbnails; drop it on any failure
+      # Every web test that reads the columns (apps/web/scripts/column-checks.txt, Issue #723): a column any of them
+      # refuses is withheld, never committed, since main's own checks would refuse it and stop the deploy. The next run
+      # tries again. The list lives in the source repo, so adding a test there needs no change here.
+      - name: Check the column against every web test that reads the columns, and draw its thumbnails; withhold it on any failure
+        id: checks
         if: steps.column.outputs.slug != ''
         continue-on-error: true
         working-directory: apps/web
         env:
           SLUG: ${{ steps.column.outputs.slug }}
         run: |
-          drop() { rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"; git checkout -- content/articles/card-images.json; echo "::warning::daily column $SLUG dropped: $1"; }
+          drop() {
+            rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"
+            git checkout -- content/articles/card-images.json content/articles/card-facts.json
+            echo "::warning::daily column $SLUG withheld by a web column check"
+            printf '### Daily column withheld\n\n%s was withheld by a web column check (the private queue names it). Nothing was committed; the next run tries again.\n' "$SLUG" >> "$GITHUB_STEP_SUMMARY"
+            echo "withheld=$1" >> "$GITHUB_OUTPUT"
+          }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile || { drop "install failed"; exit 0; }
-          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/columnVoice.test.ts src/lib/columnGates.test.ts src/lib/columnQuality.test.ts src/lib/articles.test.ts || { drop "a column test failed"; exit 0; }
+          TESTS=$(sed -n 's/^run \([^ ]*\).*/\1/p' scripts/column-checks.txt | tr -d '\r')
+          [ -n "$TESTS" ] || { drop "no web column checks are listed"; exit 0; }
+          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run $TESTS --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/column-tests.json" || { drop "a web column test failed: $(jq -r '[.testResults[] | select(.status != "passed") | .name | sub(".*/apps/web/"; "")] | join(", ") | if . == "" then "unknown" else . end' "$RUNNER_TEMP/column-tests.json" 2>/dev/null || echo unknown)"; exit 0; }
           # The drawn thumbnail needs a browser and Scryfall; when either fails the generic image written by the generator stays.
           (bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright install --with-deps chromium && node scripts/column-thumbs.mjs "$SLUG") || echo "::warning::column thumbnails not drawn; the generic image stands in"
+      - name: Tell Discord when the column was withheld
+        if: steps.checks.outputs.withheld != ''
+        continue-on-error: true
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SLUG: ${{ steps.column.outputs.slug }}
+          WHY: ${{ steps.checks.outputs.withheld }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**Daily column: withheld** $SLUG"$'\n'"$WHY"$'\n'"Nothing was committed; the next run tries again. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+      # A day with no column must never be silent (Issue #723): the pipeline prints why (every wording refused, a source gave no
+      # full answer, the budget, a title the gates refuse); the private queue gets those lines, never the site.
+      - name: Tell Discord when no column was written today
+        if: steps.column.outputs.slug == ''
+        continue-on-error: true
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          WHY=$(grep -E '^daily-column: ' "$RUNNER_TEMP/column.log" 2>/dev/null | grep -vE 'passes the gates|kept for the pages' | tail -n 8 | cut -c1-260 | head -c 1500)
+          [ -n "$WHY" ] || WHY="the pipeline printed no reason"
+          MSG="**Daily column: none today**"$'\n'"$WHY"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       - name: Send the shadow draft to the private Discord queue as a blind read (never the site)
         if: steps.column.outputs.slug != ''
         continue-on-error: true
