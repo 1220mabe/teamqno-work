@@ -1,9 +1,9 @@
 name: Hareruya live
 
-# Six times a day, every four hours (owner 2026-12-06: fresher and fuller, with no more load; three 180-minute runs became six
+# Six times a day, every four hours (owner 2026-12-06: fresher and fuller; three 180-minute runs became six
 # 90-minute runs, the same daily time ceiling of 540 minutes (a ceiling only), and GitHub drops or delays scheduled runs, so about two of the former
-# three ran; the reader also caps each UTC day's requests at the realized daily mean of the three-run schedule, shared by
-# the day's runs, asks result pages in at most two runs a day and sends nothing more that day after a real block): read new Hareruya deck pages and result pages (bounded by HARERUYA_RUN_MINUTES, 90 minutes, 6 s or
+# three ran; the reader also caps each UTC day's requests (`hareruya.daily_cap`: 3,600, and 1,600 for a week after a
+# real block; owner 2026-12-13), shared by the day's runs, asks result pages in at most two runs a day and after a real block sends nothing more in that slot; a later slot of that day still gets up to 100 requests): read new Hareruya deck pages and result pages (bounded by HARERUYA_RUN_MINUTES, 90 minutes, 6 s or
 # more apart, each page once, the recent window only; rules in docs/LEGAL_AND_ASSETS.md, Hareruya row) and commit the small
 # store in data/hareruya. The deploy that runs every two hours reads that store and makes no Hareruya request, so this job
 # (up to about 90 minutes when there is work) can never slow or block a deploy. A 403, 429, captcha or bot check ends the run with no
@@ -14,7 +14,7 @@ name: Hareruya live
 # makes sure the next slot brings a run: job `chain` waits until that slot's time and starts it (built; the reader keeps
 # it off until the owner enables it). The reader decides (`hareruya.chain_decision`:
 # never after a block or a refused page that UTC day, never past the day's runs (540 minutes over the run's 90) or its
-# 1,600 requests); this file only carries out a written "chain=yes". The cron stays as the fallback. A workflow_dispatch
+# request ceiling); this file only carries out a written "chain=yes". The cron stays as the fallback. A workflow_dispatch
 # made with the workflow token does start a run: https://docs.github.com/en/actions/concepts/security/github_token
 # ("workflow_dispatch and repository_dispatch events always create workflow runs"), and the concurrency group below keeps
 # at most one waiting run ("any existing pending job or workflow run in the same group is canceled and replaced",
@@ -68,6 +68,9 @@ jobs:
           fi
           { echo "chain=$chain"; echo "wait=$wait"; } >> "$GITHUB_OUTPUT"
       - name: Commit the store
+        # Also after a failed read: the run ledger holds what the run sent and whether it was blocked, and the day's ceilings
+        # are counted from it. The store is written atomically.
+        if: ${{ !cancelled() }}
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
         run: |
