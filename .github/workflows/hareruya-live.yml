@@ -10,6 +10,11 @@ name: Hareruya live
 # retry; the store records it and the deploy flags the source stale. A run takes up to about 90 minutes, so its store
 # reaches the next deploy or the one after it.
 # See docs/DEPLOY.md, Per-source fallback.
+# The backup schedule (owner 2026-12-14; docs/DEPLOY.md, "Backup schedule"): GitHub starts these crons one to four hours
+# late or not at all, so the Cloudflare Worker apps/ci-dispatch starts a slot's run with workflow_dispatch when the slot
+# has no run of any event 45 minutes in, at most once a slot, with the input `backup`. That run is the slot's own; a cron or
+# backup start in a slot that already had a run reads nothing (HARERUYA_EVENT and HARERUYA_BACKUP below; the Worker
+# and the reader may place a run near a slot's edge differently). Same ceilings, spacing and block rules as any run.
 # The run chain (Issue #767): GitHub started about two of the six scheduled runs a day, so a run that ends with pages left
 # makes sure the next slot brings a run: job `chain` waits until that slot's time and starts it (built; the reader keeps
 # it off until the owner enables it). The reader decides (`hareruya.chain_decision`:
@@ -23,6 +28,11 @@ on:
   schedule:
     - cron: "45 1,5,9,13,17,21 * * *"
   workflow_dispatch:
+    inputs:
+      backup:
+        description: "Set by the backup schedule (apps/ci-dispatch): this is the slot's own run, skipped when the slot already had one"
+        type: boolean
+        default: false
 
 permissions: {} # the checkout and the push use the deploy key; only the job `chain` gets the workflow token, to start the next run
 
@@ -48,6 +58,8 @@ jobs:
         id: read
         working-directory: pipeline
         env:
+          HARERUYA_EVENT: ${{ github.event_name }} # a late cron or backup start in a slot that already had its run sends nothing (`hareruya.slot_served`)
+          HARERUYA_BACKUP: ${{ inputs.backup }}
           HARERUYA_RUN_MINUTES: "90" # owner 2026-12-06: six runs of 90 minutes, the daily 540 minutes unchanged (was three of 180, 2026-12-02); the timeout leaves 15 minutes to save and push
         run: |
           uv sync --locked -q

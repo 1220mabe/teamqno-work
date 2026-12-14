@@ -6,6 +6,9 @@ name: Daily column
 on:
   schedule:
     - cron: "40 2 * * *"
+    # A second try (2026-12-14, the owner's daily-column goal): most quiet days were one run that used half the day's
+    # neuron cap. A run that finds today's column written writes no second one.
+    - cron: "40 10 * * *"
   workflow_dispatch:
 
 permissions: {} # the checkout and the push use the deploy key; nothing here needs the workflow token
@@ -102,6 +105,8 @@ jobs:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           [ -n "$HOOK" ] || exit 0
+          # The day's second run finds the column already written: nothing to report.
+          grep -q "^daily-column: today's column is already written" "$RUNNER_TEMP/column.log" && exit 0
           WHY=$(grep -E '^daily-column: ' "$RUNNER_TEMP/column.log" 2>/dev/null | grep -vE 'passes the gates|kept for the pages' | tail -n 8 | cut -c1-260 | head -c 1500)
           [ -n "$WHY" ] || WHY="the pipeline printed no reason"
           MSG="**Daily column: none today**"$'\n'"$WHY"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -139,7 +144,7 @@ jobs:
       # Issue #516: on Mondays, the week's owner-interview questions go to the private queue as a reminder (no file is
       # written here; the owner answers in a session, docs/OPERATIONS.md "Owner interview"). Never blocks the run.
       - name: Remind the owner of this week's interview questions (Mondays, private Discord queue)
-        if: success()
+        if: success() && github.event.schedule != '40 10 * * *'  # once a day: not from the second run
         continue-on-error: true
         working-directory: pipeline
         env:
