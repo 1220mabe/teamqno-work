@@ -163,6 +163,64 @@ jobs:
           MSG="**Daily column: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
 
+  # The published-pages ledger (Issue #727): every address the live sitemaps list is added to the private repo's ledger,
+  # so the deploy keeps serving it after it leaves its window, and the oldest events past the bound rotate out. No build:
+  # the sitemaps are read from the pages.dev copy of the same deploy (the domain answers 403 to the runner, as the
+  # production sweep found), two requests a run. A failure never blocks the column; it is told on Discord.
+  ledger:
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            apps/web/scripts/published-pages.mjs
+            apps/web/src/lib/paths.ts
+            apps/web/src/data/published-pages.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: Add the live sitemaps' new addresses to the ledger and rotate the oldest events
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON apps/web/scripts/published-pages.mjs --live https://sideboard-sage.pages.dev
+      - name: Commit the ledger to the private repo
+        env:
+          SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+        run: |
+          git config user.name "calibration-bot"
+          git config user.email "calibration-bot@users.noreply.github.com"
+          git add apps/web/src/data/published-pages.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "data: published-pages ledger"
+            umask 077
+            printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+            trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+            REMOTE=git@github.com:1220mabe/sideboard-sage.git
+            # Here the ledger is only appended, revived, rotated and pruned, so a rebase on a newer main replays cleanly
+            # unless make check's --sync touched the same rows; then this run gives up and the next one tries again.
+            for attempt in 1 2 3 4; do
+              if git push "$REMOTE" HEAD:main; then rm -f "$RUNNER_TEMP/wkey"; exit 0; fi
+              git fetch --depth=1 "$REMOTE" main && git rebase --onto FETCH_HEAD HEAD~1 || exit 1
+            done
+            rm -f "$RUNNER_TEMP/wkey"
+            exit 1
+          fi
+      # continue-on-error keeps a failure out of the run's result, so it is told here, as the column job does.
+      - name: Tell Discord when the ledger job failed
+        if: failure()
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**Published-pages ledger: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+
   # The writer bench (Issue #723, docs/specs/daily-column.md section 12): the old writer against the new on one past day,
   # after any column run that succeeded (the job pushes the ledger; GitHub starts the 10:40 run on the next UTC day, so
   # a bench tied to one schedule never ran). Its plan decides: at most once a UTC day, holding back a later column run's room
