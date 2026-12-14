@@ -162,3 +162,71 @@ jobs:
           [ -n "$HOOK" ] || exit 0
           MSG="**Daily column: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+
+  # The writer bench (Issue #723, docs/specs/daily-column.md section 12): the old writer against the new on one past day,
+  # after the day's second run, paid only from what the column cap has left, at most 3,600 neurons, charged to the same
+  # ledger (`column_bench shadow`; it asks nothing when the ledger does not answer, and runs only when the column job,
+  # which pushes the ledger, succeeded). Shadow only: it adopts nothing and
+  # publishes nothing; both writers' texts of that day go to the private source repo for the owner's side-by-side read.
+  # Its output holds no draft text. A failure here never blocks anything.
+  bench:
+    needs: column
+    if: ${{ needs.column.result == 'success' && github.event.schedule == '40 10 * * *' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      # The ledger is asked first (no call): a day the two runs left too little downloads nothing more.
+      - name: Compare the two writers on the next past day, from the day's leftover column neurons
+        working-directory: pipeline
+        timeout-minutes: 45 # each replay stops at 15 minutes; the commit below always runs
+        env:
+          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          uv sync --locked
+          uv run python -m sideboard_sage_pipeline.column_bench shadow --plan | tee "$RUNNER_TEMP/bench.log"
+          grep -q '^column bench plan: run' "$RUNNER_TEMP/bench.log" || exit 0
+          uv run python -m sideboard_sage_pipeline cards
+          uv run python -m sideboard_sage_pipeline.column_bench shadow | tee "$RUNNER_TEMP/bench.log"
+      - name: Tell the private Discord queue what the bench measured
+        continue-on-error: true
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] && [ -s "$RUNNER_TEMP/bench.log" ] || exit 0
+          MSG="**Column writer bench (shadow)**"$'\n'"$(grep '^column bench' "$RUNNER_TEMP/bench.log" | cut -c1-300 | head -c 1700)"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+      - name: Commit the ledger and the bench's rows, replies and side-by-side reads to the private repo
+        if: always() # neurons spent are recorded even when a replay ran out of time
+        env:
+          SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+        run: |
+          git config user.name "calibration-bot"
+          git config user.email "calibration-bot@users.noreply.github.com"
+          git add data/ai/column-ledger.json
+          [ ! -d data/ai/column-bench ] || git add data/ai/column-bench
+          if ! git diff --cached --quiet; then
+            git commit -m "data: column writer bench"
+            umask 077
+            printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+            trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+            REMOTE=git@github.com:1220mabe/sideboard-sage.git
+            for attempt in 1 2 3 4; do
+              if git push "$REMOTE" HEAD:main; then rm -f "$RUNNER_TEMP/wkey"; exit 0; fi
+              git fetch --depth=1 "$REMOTE" main && git rebase --onto FETCH_HEAD HEAD~1 || exit 1
+            done
+            rm -f "$RUNNER_TEMP/wkey"
+            exit 1
+          fi

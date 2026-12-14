@@ -1,0 +1,114 @@
+name: AdSense check
+
+# Once a day (Issue #718): the checks of the AdSense acceptance lines that need no person. The ads-on test build (test
+# unit ids, never deployed) with e2e/ads.spec.ts, the unit guards on indexing and ad slots, and three reads of our own
+# live site (scripts/adsense-check.mjs: columns in search, noindex on per-item pages outside the sitemap, text only a
+# crawler gets). Its own workflow: nothing waits for it, so it never blocks a deploy. One short Discord note when a
+# check changes to failing or to "could not run"; the state lives in the Actions cache. It asks Google for nothing and
+# never requests a review. Rules: docs/OPERATIONS.md, "Scheduled jobs and their recovery".
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adsense-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      # Read only: the cache store is at its size cap, and the deploy's entries must not be pushed out (Issue #763).
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/web/.next/cache
+          key: next-${{ hashFiles('apps/web/pnpm-lock.yaml') }}-${{ hashFiles('apps/web/src/**') }}
+          restore-keys: next-${{ hashFiles('apps/web/pnpm-lock.yaml') }}-
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !cancelled() }}
+        with:
+          path: adsense-state.json
+          key: adsense-state-${{ github.run_id }}
+          restore-keys: adsense-state-
+      - id: install
+        run: pnpm install --frozen-lockfile
+        working-directory: apps/web
+      # As ci.yml's browser job: without a Japanese font, /ja/ text is laid out as tofu.
+      - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk >/dev/null
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm build
+        working-directory: apps/web
+        env:
+          NEXT_PUBLIC_MONETIZATION_TEST: ads
+      - id: spec
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright test e2e/ads.spec.ts
+        working-directory: apps/web
+        env:
+          NEXT_PUBLIC_MONETIZATION_TEST: ads
+      - id: guards
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/adsensePages.test.ts src/lib/articles.test.ts scripts/seo-pages.test.ts scripts/word-floors.test.ts scripts/ad-pages.test.ts scripts/adsense-check.test.ts
+        working-directory: apps/web
+      - id: live
+        if: ${{ !cancelled() }}
+        run: node --no-warnings scripts/adsense-check.mjs live --origin https://teamqno.work --mirror https://sideboard-sage.pages.dev --out adsense-live.json
+      - name: Compare with the last run
+        id: compare
+        if: ${{ !cancelled() }}
+        run: node --no-warnings scripts/adsense-check.mjs verdict --state adsense-state.json --next adsense-state.next.json --alerts alerts.txt --live adsense-live.json "install=$INSTALL" "ads-build=$BUILD" "ads-spec=$SPEC" "guards=$GUARDS"
+        env:
+          INSTALL: ${{ steps.install.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          SPEC: ${{ steps.spec.outcome }}
+          GUARDS: ${{ steps.guards.outcome }}
+      # Delivery failing fails this step, so the state is not saved and the note comes with the next run.
+      - name: Tell Discord about a change to failing
+        id: tell
+        if: ${{ !cancelled() && hashFiles('alerts.txt') != '' }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -s alerts.txt ] || exit 0
+          [ -n "$HOOK" ] || { echo "::error::an AdSense check changed to failing and there is no webhook"; exit 1; }
+          MSG="**AdSense check: Failed**"$'\n'"$(head -c 1500 alerts.txt)"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" >/dev/null
+      - name: Keep the state
+        id: keep
+        if: ${{ !cancelled() && steps.tell.outcome != 'failure' && hashFiles('adsense-state.next.json') != '' }}
+        run: mv adsense-state.next.json adsense-state.json
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !cancelled() && steps.keep.outcome == 'success' }}
+        with:
+          path: adsense-state.json
+          key: adsense-state-${{ github.run_id }}
+      # The comparison itself never ran (checkout or the script broke): nothing above can speak, so say so every time.
+      - name: Tell Discord the check could not compare
+        if: failure() && steps.compare.outcome != 'success'
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**AdSense check: Failed**"$'\n'"- the run could not compare its results"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" >/dev/null
