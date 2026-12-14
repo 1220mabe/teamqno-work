@@ -161,6 +161,40 @@ jobs:
           fi
           echo "fallback=$fallback" >> "$GITHUB_OUTPUT"
           echo "commit $SHA tested=$tested promote=$promote candidate=$CANDIDATE fallback=${fallback:-none}"
+  # The backup schedule's relay (docs/DEPLOY.md, "Backup schedule"): GitHub drops most cron slots, but CI starts about
+  # every two and a half hours (its cron, the Worker apps/ci-dispatch, the owner), so each CI run applies the Worker's
+  # own rules to Watchdog and Hareruya live and starts an overdue one with the workflow token (a workflow_dispatch made
+  # with it does start a run: https://docs.github.com/en/actions/concepts/security/github_token). Hareruya live only as
+  # the slot's own run (`backup`), so a slot that already had a run, a blocked one included, reads nothing. Never CI
+  # itself. A few seconds of API calls; it cannot fail or hold up the run.
+  relay:
+    if: ${{ !inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    concurrency:
+      group: backup-relay
+      cancel-in-progress: false
+    permissions:
+      actions: write # read the run lists, start the two workflows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/backup-relay.mjs
+            apps/ci-dispatch/package.json
+            apps/ci-dispatch/src
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: Start an overdue Watchdog or Hareruya live run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/backup-relay.mjs | tee -a "$GITHUB_STEP_SUMMARY"
   # Fast checks, in parallel with the browser tests below.
   web-unit:
     needs: [ref]

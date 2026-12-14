@@ -11,7 +11,8 @@ name: Hareruya live
 # reaches the next deploy or the one after it.
 # See docs/DEPLOY.md, Per-source fallback.
 # The backup schedule (owner 2026-12-14; docs/DEPLOY.md, "Backup schedule"): GitHub starts these crons one to four hours
-# late or not at all, so the Cloudflare Worker apps/ci-dispatch starts a slot's run with workflow_dispatch when the slot
+# late or not at all, so the Cloudflare Worker apps/ci-dispatch, and the same rule in the job `relay` of every CI run
+# (workflow token), start a slot's run with workflow_dispatch when the slot
 # has no run of any event 45 minutes in, at most once a slot, with the input `backup`. That run is the slot's own; a cron or
 # backup start in a slot that already had a run reads nothing (HARERUYA_EVENT and HARERUYA_BACKUP below; the Worker
 # and the reader may place a run near a slot's edge differently). Same ceilings, spacing and block rules as any run.
