@@ -191,16 +191,19 @@ jobs:
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
         run: |
+          # The key is set up before the first git command: the checkout is sparse and partial (blob:none), so even `git add`
+          # may fetch a blob it does not hold (an attribute file outside the sparse paths) from the remote, and without the
+          # key that fetch is refused ("Permission denied (publickey)", the first run on 2026-12-15).
+          umask 077
+          printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+          trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
           git config user.name "calibration-bot"
           git config user.email "calibration-bot@users.noreply.github.com"
           git add apps/web/src/data/published-pages.txt
           if ! git diff --cached --quiet; then
             git commit -m "data: published-pages ledger"
-            umask 077
-            printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
-            trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
-            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
-            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
             REMOTE=git@github.com:1220mabe/sideboard-sage.git
             # Here the ledger is only appended, revived, rotated and pruned, so a rebase on a newer main replays cleanly
             # unless make check's --sync touched the same rows; then this run gives up and the next one tries again.
