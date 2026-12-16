@@ -189,6 +189,20 @@ jobs:
           cmd='python -m sideboard_sage_pipeline promote-name --format <Format> --name "<name>" [--as "<name players say>"]'
           MSG="**Archetype names: New**"$'\n'"$(printf '%s\n' "$new" | sed 's/^/- /' | fit 1500)"$'\n'"Promote one with:"$'\n''```'$'\n'"$cmd"$'\n''```'
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+      - name: Tell Discord what the archetype audit changed (Issue #815)
+        if: github.event.schedule != '20 3 * * 4'
+        # refresh-rules wrote audit_changes (community findings new or resolved since the last report) into data/names_coverage.json.
+        continue-on-error: true
+        working-directory: pipeline
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          note=$(jq -r '((.audit_changes.new // []) | map("- new: " + .)) + ((.audit_changes.resolved // []) | map("- resolved: " + .)) | .[]' ../data/names_coverage.json 2>/dev/null) || exit 0
+          [ -n "$note" ] || exit 0
+          fit() { awk -v max="$1" '!cut && n + length($0) + 1 <= max { n += length($0) + 1; print; next } { cut++ } END { if (cut) printf "(%d more line%s cut; the full text is in the run log)\n", cut, (cut == 1 ? "" : "s") }'; }
+          MSG="**Archetype audit: changes**"$'\n'"$(printf '%s\n' "$note" | fit 1500)"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       - name: Permission watch (big events we cannot use, ledger status, drafts waiting; Issue #313)
         if: github.event.schedule != '20 3 * * 4'
         # Reads only permitted sources (data/sources.yaml). Drafts are written on the owner's machine, never here.
