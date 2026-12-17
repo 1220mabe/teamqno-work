@@ -5,7 +5,7 @@ name: Column film
 # (owner 2026-12-08). Each run first checks every upload not yet seen public (Shorts too) and schedules again any held
 # private; then video/scripts/coverage.py names the films still owed, newest column first (not tried yet, refused or
 # failed with tries left, quota); they are rendered within a time budget, uploaded private with YouTube's own
-# scheduled publish at the next 20:00 JST and set up with thumbnail, tags, captions and playlist. The last step prints
+# scheduled publish soon after set-up (never 00:00 to 07:00 JST; owner 2026-12-17) and set up with thumbnail, tags, captions and playlist. The last step prints
 # "film-coverage: N columns unpublished" and turns the run red while a column older than 3 days still has a film not
 # public; the deploy never waits for this workflow. Without the three YOUTUBE_* secrets the upload steps print a notice
 # and do nothing.
@@ -92,7 +92,7 @@ jobs:
             video/renders/column-*.srt
           retention-days: 14
           if-no-files-found: ignore
-      - name: Upload the films, private and scheduled for 20:00 JST
+      - name: Upload the films, private and scheduled to publish soon (never 00:00 to 07:00 JST)
         if: steps.pick.outputs.any == 'true'
         env:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
