@@ -42,7 +42,7 @@ jobs:
         run: |
           # The tests need the dev dependencies; the scripts themselves use only Node.
           pnpm install --frozen-lockfile --prefer-offline >/dev/null 2>&1 || exit 1
-          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/engagement.test.ts src/lib/discordFormat.test.ts scripts/engagement.run.test.ts src/lib/flywheel.test.ts scripts/rollup.run.test.ts scripts/link-check.test.ts
+          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run src/lib/engagement.test.ts src/lib/discordFormat.test.ts scripts/engagement.run.test.ts src/lib/flywheel.test.ts scripts/rollup.run.test.ts scripts/link-check.test.ts src/lib/bufferMetrics.test.ts scripts/buffer-metrics.test.ts
       - name: Read the counts of our own posts
         continue-on-error: true
         working-directory: apps/web
@@ -67,6 +67,17 @@ jobs:
           path: buffer-ledger
           key: buffer-ledger-none
           restore-keys: buffer-ledger-
+      # Our own X posts' counts from Buffer's post metrics (Issue #816): one settled day a night, 1 to 3 requests of the
+      # same 30-day allowance the posts use, none when the ledger says it is down to its margin. Writes data/metrics/x.json.
+      - name: X post counts from Buffer
+        continue-on-error: true
+        timeout-minutes: 3
+        working-directory: apps/web
+        env:
+          BUFFER_TOKEN: ${{ secrets.BUFFER_TOKEN }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+          BUFFER_ORGANIZATION_ID: ${{ vars.BUFFER_ORGANIZATION_ID }}
+        run: pnpm buffer-metrics --ledger "$GITHUB_WORKSPACE/buffer-ledger/ledger.json"
       - name: Flywheel rollup (this week's row, stalled loops, revenue rungs; Discord once per change)
         continue-on-error: true
         working-directory: apps/web
