@@ -4,7 +4,8 @@ name: Column film
 # gets four films, the long film (16:9) and the Short (9:16) in English and Japanese, and none is left unpublished
 # (owner 2026-12-08). Each run first checks every upload not yet seen public (Shorts too) and schedules again any held
 # private; then video/scripts/coverage.py names the films still owed, newest column first (not tried yet, refused or
-# failed with tries left, quota); they are rendered within a time budget, uploaded private with YouTube's own
+# failed with tries left, quota), then up to 3 films of older columns while the day's quota has room (the backfill,
+# owner 2026-12-17); they are rendered within a time budget, uploaded private with YouTube's own
 # scheduled publish soon after set-up (never 00:00 to 07:00 JST; owner 2026-12-17) and set up with thumbnail, tags, captions and playlist. The last step prints
 # "film-coverage: N columns unpublished" and turns the run red while a column older than 3 days still has a film not
 # public; the deploy never waits for this workflow. Without the three YOUTUBE_* secrets the upload steps print a notice
@@ -75,12 +76,17 @@ jobs:
           bash video/scripts/film-setup.sh | tee "$RUNNER_TEMP/setup.log"
           if grep -qx 'ja=yes' "$RUNNER_TEMP/setup.log"; then echo "locs=en ja" >> "$GITHUB_OUTPUT"; else echo "locs=en" >> "$GITHUB_OUTPUT"; fi
       - name: Render the films (a film that fails a check is left out with its reason)
+        id: render
         if: steps.pick.outputs.any == 'true'
         env:
           LOCS: ${{ steps.setup.outputs.locs }}
           BUDGET_MIN: "75"
           MAX_COLUMNS: "3" # about 12 films: 6,600-7,800 of the 10,000 set-up units a day
-        run: bash video/scripts/film-queue.sh "$RUNNER_TEMP/todo.tsv" "$RUNNER_TEMP/rendered.tsv"
+        run: |
+          rc=0
+          bash video/scripts/film-queue.sh "$RUNNER_TEMP/todo.tsv" "$RUNNER_TEMP/rendered.tsv" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT" # 3: the film guards failed (the alert step names it)
+          exit "$rc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.pick.outputs.any == 'true'
         with:
@@ -99,9 +105,11 @@ jobs:
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: |
+          set -o pipefail
           [ -f "$RUNNER_TEMP/rendered.tsv" ] || exit 0
-          python3 video/scripts/upload.py drain "$RUNNER_TEMP/rendered.tsv"
+          python3 video/scripts/upload.py drain "$RUNNER_TEMP/rendered.tsv" | tee "$RUNNER_TEMP/upload.log"
       - name: Commit the upload record, posters and site entries
+        id: commit
         if: ${{ !cancelled() }}
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
@@ -124,8 +132,26 @@ jobs:
             rm -f "$RUNNER_TEMP/wkey"
             exit 1
           fi
+      - name: Alert when the film guards failed or no film went up while films are owed
+        id: alert
+        if: ${{ always() && steps.pick.outputs.any == 'true' }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          HAVE_YOUTUBE: ${{ secrets.YOUTUBE_REFRESH_TOKEN != '' }}
+          RENDER_RC: ${{ steps.render.outputs.rc }}
+        run: |
+          flag=""
+          [ "$HAVE_YOUTUBE" = true ] || flag="--no-youtube"
+          rc=0
+          python3 video/scripts/coverage.py --alerts "$RUNNER_TEMP/todo.tsv" --render-rc "${RENDER_RC:-1}" --upload-log "$RUNNER_TEMP/upload.log" $flag > "$RUNNER_TEMP/alerts.txt" || rc=$?
+          cat "$RUNNER_TEMP/alerts.txt"
+          if [ "$rc" != 0 ] && [ -n "$HOOK" ]; then
+            MSG="**Column film: $(sed -n 's/^::error title=\([^:]*\)::.*/\1/p' "$RUNNER_TEMP/alerts.txt" | head -n 1)**"$'\n'"$(sed 's/^::error title=[^:]*:://' "$RUNNER_TEMP/alerts.txt")"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" > /dev/null || true
+          fi
+          exit "$rc"
       - name: Tell Discord when the run failed
-        if: failure()
+        if: ${{ failure() && (steps.alert.outcome != 'failure' || steps.commit.outcome == 'failure') }} # the alert step already told why, unless the upload record was not committed (a double upload next run)
         env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
