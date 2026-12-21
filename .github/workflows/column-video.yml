@@ -85,7 +85,7 @@ jobs:
         run: |
           rc=0
           bash video/scripts/film-queue.sh "$RUNNER_TEMP/todo.tsv" "$RUNNER_TEMP/rendered.tsv" || rc=$?
-          echo "rc=$rc" >> "$GITHUB_OUTPUT" # 3: the film guards failed (the alert step names it)
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit "$rc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.pick.outputs.any == 'true'
@@ -108,6 +108,9 @@ jobs:
           set -o pipefail
           [ -f "$RUNNER_TEMP/rendered.tsv" ] || exit 0
           python3 video/scripts/upload.py drain "$RUNNER_TEMP/rendered.tsv" | tee "$RUNNER_TEMP/upload.log"
+      - name: The run's health (video/renders/video-health.json, not committed; coverage.health)
+        if: ${{ !cancelled() }}
+        run: python3 video/scripts/coverage.py --health video/renders/video-health.json | tee "$RUNNER_TEMP/health.txt"
       - name: Commit the upload record, posters and site entries
         id: commit
         if: ${{ !cancelled() }}
@@ -174,3 +177,9 @@ jobs:
           [ "$rc" = 0 ] || echo "::error::$last"
           echo "$last"
           exit "$rc"
+      - name: Video health (one line)
+        if: always()
+        run: |
+          line=$(cat "$RUNNER_TEMP/health.txt" 2>/dev/null || python3 video/scripts/coverage.py --health video/renders/video-health.json || true)
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line"
