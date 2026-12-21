@@ -692,6 +692,14 @@ jobs:
       - name: Install the page writer
         working-directory: repo/apps/web
         run: pnpm install --frozen-lockfile
+      # The news desk file as it is live now: the page writer restores it (repo/apps/web/scripts/seo-pages.mjs,
+      # restorePageData) when this run's data lacks it, so one failed source never turns /news/ into an error page
+      # (Issue #708). It sits in the pages job, which has only a sparse checkout of apps/web, and does not depend on
+      # whether the data was rebuilt. A failed fetch removes the file and the page shows its error state.
+      - name: Keep the live news desk file as the last good copy
+        run: |
+          mkdir -p repo/data/news
+          curl -fsS --max-time 20 --retry 2 "https://sideboard-sage.pages.dev/api/v1/newsdesk.json" -o repo/data/news/newsdesk.last-good.json || rm -f repo/data/news/newsdesk.last-good.json
       # PROVENANCE_KEY keys the data-file stamp (scripts/provenance.mjs, docs/SECURITY.md); without it the stamp is
       # unkeyed and the deploy goes on. Only this step sees it: install scripts never do.
       - name: Write the format, archetype and tournament pages
