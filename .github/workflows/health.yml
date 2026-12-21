@@ -261,7 +261,7 @@ jobs:
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
 
   # X posting stalls silently (no queue, a rejected token, CI not posting). The Buffer ledger (Actions cache) records the
-  # slot of every post it booked; when the newest slot is more than 36 hours old, or the ledger is missing, this sends one
+  # slot of every post it booked; when the newest slot is more than 18 hours old, or the ledger is missing, this sends one
   # Discord message. BUFFER_POSTING=off skips it, as it skips the posting. No token is used or printed.
   x-posting:
     runs-on: ubuntu-latest
@@ -287,9 +287,9 @@ jobs:
           newest=$(jq -r '[.xslots[]?.at] | max // empty' "$ledger" 2>/dev/null || true)
           at=$(jq -rn --arg d "$newest" '$d | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601' 2>/dev/null || true)
           echo "newest booked X post: ${newest:-none}"
-          [ -n "$at" ] && [ "$at" -lt $(( $(date -u +%s) - 36 * 3600 )) ] || [ -z "$at" ] || exit 0
+          [ -n "$at" ] && [ "$at" -lt $(( $(date -u +%s) - 18 * 3600 )) ] || [ -z "$at" ] || exit 0
           [ -n "$HOOK" ] || { echo "::error::X posting looks stalled and there is no webhook"; exit 1; }
-          MSG="**X posting: no post booked for 36 hours** (newest: ${newest:-none})"$'\n'"Check the latest CI run's Buffer step, the BUFFER_TOKEN secret and docs/OPERATIONS.md."
+          MSG="**X posting: no post booked for 18 hours** (newest: ${newest:-none})"$'\n'"Check the latest CI run's Buffer step, the BUFFER_TOKEN secret and docs/OPERATIONS.md."
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
 
   # Column films stall silently too (owner 2026-12-22: YouTube must never stop; Issue #724). The film ledger in the
@@ -318,6 +318,36 @@ jobs:
             video/scripts/coverage.py
             apps/web/content/articles
           sparse-checkout-cone-mode: false
+      # The column itself (owner 2026-12-22: none of the three channels may go quiet unnoticed): 5 of 14 days had one.
+      # A film is only owed to a published column, so the film check below stays silent when none is published.
+      - name: Newest published column
+        id: column
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          python3 - <<'E' >> "$GITHUB_OUTPUT"
+          import datetime, glob, re
+          days = []
+          for path in glob.glob("apps/web/content/articles/*.md"):
+              head = open(path, encoding="utf-8").read(2000)
+              found = re.search(r"^date:\s*[\"']?(\d{4}-\d{2}-\d{2})", head, re.M)
+              if found:
+                  days.append(datetime.date.fromisoformat(found.group(1)))
+          if not days:
+              raise SystemExit("no dated column found: the check cannot tell")
+          newest = max(days)
+          age = (datetime.datetime.now(datetime.timezone.utc).date() - newest).days
+          print(f"newest={newest}")
+          print(f"stalled={'true' if age >= 2 else 'false'}")
+          E
+      - name: Alert (no column for 2 days)
+        if: steps.column.outputs.stalled == 'true'
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NEWEST: ${{ steps.column.outputs.newest }}
+        run: |
+          [ -n "$HOOK" ] || { echo "::error::the daily column looks stalled and there is no webhook"; exit 1; }
+          MSG="**Daily column: none published since $NEWEST**"$'\n'"Check the latest Daily column run (its refusal lines) and docs/OPERATIONS.md."
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       - name: Newest column film upload
         id: watch
         if: steps.gate.outputs.run == 'true'
