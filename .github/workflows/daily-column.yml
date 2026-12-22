@@ -74,7 +74,8 @@ jobs:
         run: |
           drop() {
             rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"
-            git checkout -- content/articles/card-images.json content/articles/card-facts.json
+            rm -f public/media/s/"$SLUG".*
+            git checkout -- content/articles/card-images.json content/articles/card-facts.json public/media/quality.json
             echo "::warning::daily column $SLUG withheld by a web column check"
             printf '### Daily column withheld\n\n%s was withheld by a web column check (the private queue names it). Nothing was committed; the next run tries again.\n' "$SLUG" >> "$GITHUB_STEP_SUMMARY"
             echo "withheld=$1" >> "$GITHUB_OUTPUT"
@@ -83,8 +84,8 @@ jobs:
           TESTS=$(sed -n 's/^run \([^ ]*\).*/\1/p' scripts/column-checks.txt | tr -d '\r')
           [ -n "$TESTS" ] || { drop "no web column checks are listed"; exit 0; }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run $TESTS --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/column-tests.json" || { drop "a web column test failed: $(jq -r '[.testResults[] | select(.status != "passed") | .name | sub(".*/apps/web/"; "")] | join(", ") | if . == "" then "unknown" else . end' "$RUNNER_TEMP/column-tests.json" 2>/dev/null || echo unknown)"; exit 0; }
-          # The drawn thumbnail needs a browser and Scryfall; when either fails the generic image written by the generator stays.
-          (bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright install --with-deps chromium && node scripts/column-thumbs.mjs "$SLUG") || echo "::warning::column thumbnails not drawn; the generic image stands in"
+          # A drawing that fails or is refused gives way to the generic image; only a column even that cannot carry is withheld.
+          bash "$GITHUB_WORKSPACE/scripts/draw-column-thumbs.sh" "$SLUG" || { drop "the picture check failed"; exit 0; }
       - name: Tell Discord when the column was withheld
         if: steps.checks.outputs.withheld != ''
         continue-on-error: true
