@@ -36,7 +36,8 @@ jobs:
           log="$RUNNER_TEMP/live.log"
           rc=0
           uv run python -m sideboard_sage_pipeline limited17 >"$log" 2>&1 || rc=$?
-          grep -E '^17lands' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          # A duty line comes as a GitHub warning (`::warning title=17Lands site::17lands ...`): it passes too.
+          grep -E '^(::warning title=17Lands site::)?17lands' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           [ "$rc" -eq 0 ] || { echo "FAILED (exit $rc): limited17"; exit "$rc"; }
           rc=0
           uv run python -m sideboard_sage_pipeline limited17-draft >"$log" 2>&1 || rc=$?
