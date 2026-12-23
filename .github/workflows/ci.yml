@@ -40,6 +40,10 @@ on:
         description: "Candidate: the full 40-character sha of a commit pushed to a candidate branch. Runs the tests only (no data, no deploy, no posting); scripts/push-main.sh moves main to it on green"
         type: string
         default: ""
+      reads_key:
+        description: "Candidate: the public half of a one-off key (base64). The run gives back, sealed with it, which files each test read; only scripts/push-main.sh, which made the key, can open it"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -337,11 +341,12 @@ jobs:
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Every spec still runs; three runners each take a third (the longest job on the critical path).
+    # Every spec still runs, spread over ten runners: three took 13 to 23 minutes each (2716 tests, about 50 minutes of work,
+    # 2026-12-22). The account runs 20 jobs at a time; a candidate run now uses at most 16.
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/3", "2/3", "3/3"]
+        shard: ["1/10", "2/10", "3/10", "4/10", "5/10", "6/10", "7/10", "8/10", "9/10", "10/10"]
     defaults:
       run:
         working-directory: apps/web
@@ -420,7 +425,35 @@ jobs:
           cache-dependency-glob: pipeline/uv.lock
       - run: uv sync --locked
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run ruff check .
-      - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run pytest -q
+      # Four processes: the runner has four cores, and one process made this the longest job of the run (26 minutes, 2026-12-22).
+      # A commit from before pytest-xdist came in is still tested, in one.
+      - run: |
+          uv run python -c 'import xdist' 2>/dev/null && spread='-n 4 --dist worksteal' || spread=
+          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run pytest -q $spread
+        env:
+          SBS_DATA_READS: ${{ inputs.reads_key != '' && format('{0}/reads.txt', runner.temp) || '' }}
+      # scripts/push-main.sh needs the list to merge a data-only move of main without a second run. This repository is public
+      # and the list names private files: it is never printed and only leaves this machine sealed. A failure here costs that
+      # merge a second run, nothing else.
+      - name: Seal the list of what the tests read
+        if: ${{ inputs.reads_key != '' }}
+        continue-on-error: true
+        env:
+          READS_KEY: ${{ inputs.reads_key }}
+          SHA: ${{ needs.ref.outputs.sha }}
+        run: |
+          set -o pipefail
+          printf '%s' "$READS_KEY" | base64 -d | openssl x509 -inform DER -out "$RUNNER_TEMP/reads.pem"
+          { echo "# $SHA"; cat "$RUNNER_TEMP/reads.txt"; } | openssl smime -encrypt -aes256 -binary -outform DER -out "$RUNNER_TEMP/reads.enc" "$RUNNER_TEMP/reads.pem"
+          rm -f "$RUNNER_TEMP/reads.txt"
+      - if: ${{ inputs.reads_key != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reads
+          path: ${{ runner.temp }}/reads.enc
+          if-no-files-found: ignore
+          retention-days: 1
       # The parameter backtest (Issue #269): the accepted PRIOR_MATCHES, HALF_LIFE_DAYS and LEAGUE_WEIGHT must still beat the
       # values they replaced on the frozen archived months (data/backtest_gate.json). Reads the card file the data job caches.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -601,7 +634,7 @@ jobs:
           # Pictures for list cards in no format's card file (a set newer than the bulk file), via /cards/collection;
           # only asks when something is missing, and a failure only means card backs in the share images (Issue #249).
           uv run python -m sideboard_sage_pipeline unlisted-art || echo "unlisted art: skipped"
-          # Token pictures for the playtest table, via /cards/collection; a failure only means the text frame (Issue #384).
+          # Token pictures for the playtest table, off the saved card file; a failure only means the text frame (Issue #384).
           uv run python -m sideboard_sage_pipeline token-art || echo "token art: skipped"
       # Pre-publish gate (#135) with quarantine: data that fails it (exit 1) is not published. The run ships its code with the
       # last good data (the newest `api-good-` copy, saved below only after a pass) and still ends green, so nothing wedges.
@@ -834,10 +867,15 @@ jobs:
       - name: Count the files (Cloudflare Pages allows 20,000)
         working-directory: repo/apps/web
         run: node scripts/budget.mjs --files --site "$GITHUB_WORKSPACE/out"
+      # One file, not 16,500: the deploy took 48 s to download and unpack them one by one (2026-12-22). Without the hidden files,
+      # as before (the upload step leaves them out by itself).
+      - name: Pack the pages
+        run: find out -path '*/.*' -prune -o -type f -print0 | tar -cf "$RUNNER_TEMP/pages.tar" --null -T -
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.PAGES_ARTIFACT }}
-          path: out
+          path: ${{ runner.temp }}/pages.tar
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
@@ -909,7 +947,9 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ env.PAGES_ARTIFACT }}
-          path: out
+          path: ${{ runner.temp }}
+      - name: Unpack the pages
+        run: tar -xf "$RUNNER_TEMP/pages.tar" && test -s out/index.html
       # pipeline and data/partners (with data/sources.yaml beside it) only for the partner pages below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

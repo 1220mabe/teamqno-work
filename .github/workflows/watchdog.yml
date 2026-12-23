@@ -93,6 +93,33 @@ jobs:
           fi
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f as_schedule=true
           notify "**Watchdog: live data ${age}h old**"$'\n'"Started a CI run to refresh it. If this repeats, a person needs to look."
+      # scripts/push-main.sh takes its candidate branch away however it ends. One left behind hours after its tests ended is a
+      # landing that was killed (a closed laptop, an ended session): tested work that nobody is bringing in. Told in the
+      # first ticks after it is found, then the branch is only a line in the log.
+      - name: Tell Discord about a landing that stopped
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.SOURCE_KEY }}
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
+          left=$(GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts" \
+            git ls-remote --heads git@github.com:1220mabe/sideboard-sage.git 'refs/heads/candidate/*' | sed 's|.*refs/heads/candidate/||') || left=
+          rm -f "$RUNNER_TEMP/key"
+          [ -n "$left" ] || { echo "no landing is waiting"; exit 0; }
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event workflow_dispatch --limit 60 --json displayTitle,status,conclusion,updatedAt)
+          for sha in $left; do
+            read -r end at < <(printf '%s' "$runs" | jq -r --arg t "CI (candidate $sha)" '[.[] | select(.displayTitle == $t)][0] | select(.status == "completed") | "\(.conclusion) \(.updatedAt | fromdateiso8601)"') || continue
+            age=$(( ($(date +%s) - at) / 3600 ))
+            echo "candidate ${sha:0:9}: tests ended $end ${age}h ago, the branch is still there"
+            [ "$age" -ge 3 ] && [ "$age" -lt 8 ] || continue
+            MSG="**Watchdog: a landing stopped**"$'\n'"The tests of ${sha:0:9} ended $end ${age}h ago and main has not taken it in. Run make push-main again."
+            [ -n "$HOOK" ] && curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+          done
       - name: Tell Discord when the run failed
         if: failure()
         env:
