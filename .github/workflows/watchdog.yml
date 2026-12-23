@@ -4,8 +4,11 @@ name: Watchdog
 # watched workflow scripts/watchdog.mjs checks whether its newest slot went uncovered past a grace and then starts it
 # once, or re-runs only the failed jobs of a run that died of an infrastructure fault (never a check's refusal). At
 # most one recovery per workflow in 6 hours and two a UTC day, three a tick, never while a run is queued or running;
-# a recovery that fails is not tried again but named once a day on Discord. Never touched: Hareruya live, CI, News
+# a recovery that fails is not tried again but named once a day on Discord. Never touched: Hareruya live, News
 # picks (they post or follow their own rules). The ledger of recoveries and alerts lives in the Actions cache.
+# CI has one rule of its own, whatever the cause: live data over 9 hours old (a deploy happens at least every 8) and no
+# run of it waiting or running starts one that behaves like a scheduled run. On 2026-12-22 the live data sat for 14
+# hours and nothing here looked at its age.
 # Rules and the inventory: docs/OPERATIONS.md, "Scheduled jobs and their recovery".
 on:
   schedule:
@@ -61,6 +64,35 @@ jobs:
           [ -n "$HOOK" ] || { echo "watchdog: no Discord webhook, the alert stays in the summary only"; exit 0; }
           MSG="**Watchdog: Needs a person**"$'\n'"$(sed 's/^/- /' watchdog-alerts.txt | head -c 1500)"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || echo "watchdog: the Discord alert was not delivered (the ledger marks it sent; it comes again tomorrow if still true)"
+      - name: Refresh the live data when it is too old
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          STATUS_URL: https://sideboard-sage.pages.dev/api/v1/status.json
+        run: |
+          notify() {
+            echo "$1"
+            [ -n "$HOOK" ] && curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+          }
+          status=$(curl -fsS --retry 3 --retry-delay 10 --max-time 20 "$STATUS_URL") || status=
+          at() { printf '%s' "$status" | jq -r "$1 // empty | sub(\"\\\\.[0-9]+\"; \"\") | sub(\"\\\\+00:00$\"; \"Z\") | fromdateiso8601" 2>/dev/null; }
+          built=$(at .generated_at) || built=
+          held=$(at .quarantine.checked_at) || held=
+          # Data the gate holds is told by the gate itself, for as long as the gate keeps checking.
+          if [ -n "$held" ] && [ $(( ($(date +%s) - held) / 3600 )) -lt 9 ]; then echo "the data gate holds the live data (already told)"; exit 0; fi
+          [ -n "$built" ] || { notify "**Watchdog: the live status.json cannot be read**"; exit 0; }
+          age=$(( ($(date +%s) - built) / 3600 ))
+          [ "$age" -ge 9 ] || { echo "live data is ${age}h old"; exit 0; }
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --limit 20 --json status,displayTitle --jq '[.[] | select(.status != "completed" and (.displayTitle | startswith("CI (candidate") | not))] | length')
+          if [ "$busy" != 0 ]; then
+            # A run is on its way, which is usual right after one starts. Past 12 h that is no longer an answer.
+            [ "$age" -ge 12 ] || { echo "live data is ${age}h old, and a CI run is on its way"; exit 0; }
+            notify "**Watchdog: live data ${age}h old**"$'\n'"A CI run is going but has not refreshed it. A person needs to look."
+            exit 0
+          fi
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f as_schedule=true
+          notify "**Watchdog: live data ${age}h old**"$'\n'"Started a CI run to refresh it. If this repeats, a person needs to look."
       - name: Tell Discord when the run failed
         if: failure()
         env:

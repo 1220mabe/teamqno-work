@@ -5,8 +5,8 @@ name: CI
 run-name: ${{ inputs.ref && format('CI (candidate {0})', inputs.ref) || inputs.as_schedule == true && 'CI (backup schedule)' || 'CI' }}
 
 # This file lives in the public runner repo; the code it builds is checked out from the private source repo with a deploy
-# key. Only the owner can start it: a schedule or a manual run, never a pull request, an issue or another workflow, so
-# nobody else can reach a secret. Source of truth: runner/ in the private repo (scripts/publish-runner.sh copies it).
+# key. It starts only from a schedule, a manual run, or this repo's own watchdog when the live data is old: never a pull
+# request or an issue, so nobody else can reach a secret. Source of truth: runner/ in the private repo (scripts/publish-runner.sh copies it).
 on:
   schedule:
     - cron: "20 */2 * * *" # the runner repo is public, so minutes are free: check every 2 hours, deploy only when worth it (deploy-check)
@@ -200,6 +200,7 @@ jobs:
     needs: [ref]
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/web
@@ -227,6 +228,7 @@ jobs:
     needs: [ref]
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: apps/sync
@@ -254,6 +256,7 @@ jobs:
     needs: [ref]
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: apps/web
@@ -280,6 +283,7 @@ jobs:
   site:
     needs: [ref]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       COMMIT: ${{ needs.ref.outputs.sha }}
       SITE_ARTIFACT: site
@@ -332,6 +336,7 @@ jobs:
     needs: [ref, site]
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Every spec still runs; three runners each take a third (the longest job on the critical path).
     strategy:
       fail-fast: false
@@ -358,8 +363,36 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # The runner has no Japanese font; without one, /ja/ text is laid out as tofu and rewraps when the web font
       # arrives (CLS gate on /ja/trust/ and /ja/support/, Issue #563). Real readers always have a CJK system font.
-      - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk && fc-list :lang=ja | head -3
+      # The package is kept in the Actions cache: on 2026-12-23 the mirror took 23 minutes to serve it.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: cjk
+        with:
+          path: ~/cjk-deb
+          key: cjk-font-${{ runner.os }}-v1
+      - name: Japanese font
+        id: font
+        timeout-minutes: 35
         working-directory: .
+        run: |
+          mkdir -p ~/cjk-deb
+          if ! ls ~/cjk-deb/fonts-noto-cjk_*.deb >/dev/null 2>&1; then
+            cd ~/cjk-deb
+            # A slow mirror (23 minutes on 2026-12-23): one attempt with room; a cut-off file is removed.
+            sudo timeout 120 apt-get update || true
+            timeout 1800 apt-get download fonts-noto-cjk || rm -f ./*.deb*
+            cd - >/dev/null
+          fi
+          sudo dpkg -i ~/cjk-deb/fonts-noto-cjk_*.deb || { rm -f ~/cjk-deb/*.deb; sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk; }
+          # hashFiles cannot see outside the workspace, so the step says whether there is a package to keep.
+          if ls ~/cjk-deb/fonts-noto-cjk_*.deb >/dev/null 2>&1; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
+          fc-list :lang=ja | head -3
+      # Saved at once, not when the job ends: a red spec must not throw the download away. The matrix shards race for one
+      # key; the losers only warn.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ steps.cjk.outputs.cache-hit != 'true' && steps.font.outputs.kept == 'true' }}
+        with:
+          path: ~/cjk-deb
+          key: cjk-font-${{ runner.os }}-v1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: site
@@ -370,6 +403,7 @@ jobs:
     needs: [ref]
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: pipeline
@@ -445,6 +479,7 @@ jobs:
     # !cancelled(): success() would also look at the failed test jobs behind `verdict`.
     if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       COMMIT: ${{ needs.verdict.outputs.ship }}
       SITE_ARTIFACT: site-fallback
@@ -460,8 +495,9 @@ jobs:
     needs: [ref]
     if: ${{ vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
-    # Recent runs took 25 s to 12 min; a stuck run must not hold the runner for GitHub's 6 h default.
-    timeout-minutes: 30
+    # A build takes about 5 to 25 min. A run cancelled here saves no cache, so the next one repeats the same work: on
+    # 2026-12-22 that left the live data a day old. Leave room.
+    timeout-minutes: 45
     env:
       COMMIT: ${{ needs.ref.outputs.sha }}
       API_ARTIFACT: api
@@ -483,13 +519,19 @@ jobs:
         run: echo "d=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       # Scryfall's bulk file, the MTGO checkout and the TopDeck.gg answers are kept per day, so
       # several deploys in one day reuse them (and a failing source falls back to the last answer).
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: pipeline/data
           key: pipeline-data-${{ steps.day.outputs.d }}-${{ env.RUN_KEY }}
           restore-keys: |
             pipeline-data-${{ steps.day.outputs.d }}-
             pipeline-data-
+      # The card names the refresh job fetched, in their own cache so neither job overwrites the other's files.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: pipeline/card-names
+          key: card-names-none
+          restore-keys: card-names-
       # A UI-only deploy reuses the last good data (cuts about 3 minutes); no cached copy means a normal build.
       - name: Reuse the last good data
         id: api
@@ -499,14 +541,34 @@ jobs:
           path: apps/web/public/api
           key: api-good-none
           restore-keys: api-good-
-      - id: mode
-        run: echo "build=${{ inputs.reuse_data == true && steps.api.outputs.cache-matched-key != '' && 'false' || 'true' }}" >> "$GITHUB_OUTPUT"
+      # "Reuse" is for a UI change shortly after a build. Older data is built again, so a stalled schedule cannot be
+      # hidden by one manual deploy after another (Issue #787).
+      - name: Build the data or reuse it
+        id: mode
+        env:
+          REUSE: ${{ inputs.reuse_data == true && steps.api.outputs.cache-matched-key != '' }}
+        run: |
+          build=true
+          if [ "$REUSE" = true ]; then
+            built=$(jq -r '.generated_at // empty | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601' apps/web/public/api/v1/status.json 2>/dev/null || true)
+            if [ -n "$built" ] && [ $(( $(date +%s) - built )) -lt 21600 ]; then
+              build=false
+            else
+              echo "::notice::the last good data is over 6 hours old or has no time: building it again"
+              rm -rf apps/web/public/api
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+      # The step's limit is under the job's, so a slow build ends as a failure (alerted) and what it read is still saved.
       - name: Build the static API (cards from Scryfall, tournaments from MTGO, TopDeck.gg and Spicerack)
+        id: build
         if: ${{ steps.mode.outputs.build == 'true' }}
+        timeout-minutes: 36
         working-directory: pipeline
         env:
           TOPDECK_API_KEY: ${{ secrets.TOPDECK_API_KEY }}
           SPICERACK_API_KEY: ${{ secrets.SPICERACK_API_KEY }}
+          NAMES_WHOLE_FETCH: defer # the whole card-name refetch (25 min) belongs to names-refresh.yml, never to a deploy
         run: |
           uv sync --locked
           # What is live now: the banned lists (a ban is a difference from them) and the Journal reports (a ban report
@@ -529,6 +591,8 @@ jobs:
           done
           uv run python -m sideboard_sage_pipeline cards
           # Card names per language: one search each, cached in pipeline/data for a week; a failure keeps the cached copy.
+          # An older commit (the fallback) has no names-adopt.
+          uv run python -m sideboard_sage_pipeline names-adopt card-names data || echo "names-adopt: skipped"
           uv run python -m sideboard_sage_pipeline names
           uv run python -m sideboard_sage_pipeline api
           # Card roles for the playtest opponent, read from the local bulk file (no network); only the playtest loads them.
@@ -638,6 +702,24 @@ jobs:
           path: apps/web/public/api
           retention-days: 1
           compression-level: 6
+      # Saved even when the build failed or ran out of time: what was read stays read (the sources are asked once per page),
+      # and the next run does not start over. What the stop may have cut off is dropped first.
+      - name: Drop half-written files
+        if: ${{ always() && (steps.build.outcome == 'failure' || steps.build.outcome == 'cancelled') }}
+        working-directory: pipeline
+        run: |
+          rm -f data/cards.sqlite*
+          find data -name '*.json' -size -30M -print0 | while IFS= read -r -d '' f; do { [ -s "$f" ] && jq empty "$f" >/dev/null 2>&1; } || rm -f "$f"; done
+          find data -name '*.gz' -print0 | while IFS= read -r -d '' f; do gzip -t "$f" 2>/dev/null || rm -f "$f"; done
+          # A killed git leaves a lock that fails every later fetch, or a half clone that never completes.
+          find data -path '*/.git/*' -name '*.lock' -delete
+          find data -type d -name .git -prune -print0 | while IFS= read -r -d '' g; do git --git-dir="$g" rev-parse -q --verify HEAD >/dev/null 2>&1 || rm -rf "${g%/.git}"; done
+      - name: Keep the source files
+        if: ${{ always() && steps.mode.outputs.build == 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: pipeline/data
+          key: pipeline-data-${{ steps.day.outputs.d }}-${{ env.RUN_KEY }}
 
   # Deploys only after the checks pass, and only from main: the tested site plus the fresh data.
   # Turn on by setting the repo variable DEPLOY_ENABLED=true and adding the
@@ -649,6 +731,7 @@ jobs:
     needs: [ref, site, data]
     if: ${{ !cancelled() && needs.site.result == 'success' && needs.data.result == 'success' && needs.data.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -764,6 +847,7 @@ jobs:
     needs: [ref, verdict]
     if: ${{ !cancelled() && needs.verdict.result == 'success' && needs.verdict.outputs.via == 'fallback' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       COMMIT: ${{ needs.verdict.outputs.ship }}
       API_ARTIFACT: api-fallback
@@ -776,6 +860,7 @@ jobs:
     needs: [ref, verdict, site-fallback, data-fallback]
     if: ${{ !cancelled() && needs.verdict.outputs.via == 'fallback' && needs.site-fallback.result == 'success' && needs.data-fallback.result == 'success' && needs.data-fallback.outputs.deploy == 'true' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -798,6 +883,7 @@ jobs:
     # pages job, and with it this one (Issue #310). A force_fallback rehearsal runs this job without uploading or posting.
     if: ${{ !cancelled() && needs.verdict.result == 'success' && vars.DEPLOY_ENABLED == 'true' && needs.ref.outputs.candidate != 'true' && (needs.verdict.outputs.via == 'head' && needs.verdict.outputs.ship == needs.ref.outputs.sha && needs.pages.result == 'success' || needs.verdict.outputs.via == 'fallback' && needs.pages-fallback.result == 'success') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     # Posting secrets are not in the job env: install, build and the Cloudflare deploy never see them. Only the
@@ -1072,6 +1158,7 @@ jobs:
     needs: [ref, verdict]
     if: ${{ !cancelled() && (needs.verdict.outputs.passed == 'true' || needs.ref.outputs.promote == 'true' && needs.verdict.outputs.via == 'head') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: mkdir .tested && echo ok > .tested/ok
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -1083,10 +1170,42 @@ jobs:
   # everyone). GitHub also emails the owner about a failed scheduled run. failure() covers every job before these, so
   # failed tests on main alert on every run, even when the fallback commit was deployed. A red candidate is the gate
   # working (main did not move): scripts/push-main.sh reports it to whoever pushed, so it does not alert here.
-  alert:
-    needs: [ref, verdict, data, site, data-fallback, site-fallback, deploy, mark]
-    if: ${{ failure() && needs.ref.outputs.discord == 'true' && !inputs.ref }}
+  # The last word on freshness: whatever this run did, say so when the live data is old. The watchdog waits while a run
+  # is going, and a run that is cancelled or finds nothing to ship says nothing by itself.
+  freshness:
+    needs: [ref, deploy]
+    if: ${{ always() && !inputs.ref && needs.ref.outputs.candidate != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Say so when the live data is old
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS_URL: https://sideboard-sage.pages.dev/api/v1/status.json
+        run: |
+          status=$(curl -fsS --retry 3 --retry-delay 10 --max-time 20 "$STATUS_URL") || status=
+          at() { printf '%s' "$status" | jq -r "$1 // empty | sub(\"\\\\.[0-9]+\"; \"\") | sub(\"\\\\+00:00$\"; \"Z\") | fromdateiso8601" 2>/dev/null; }
+          built=$(at .generated_at) || built=
+          held=$(at .quarantine.checked_at) || held=
+          # Data the gate holds is told by the gate itself, for as long as the gate keeps checking.
+          if [ -n "$held" ] && [ $(( ($(date +%s) - held) / 3600 )) -lt 9 ]; then echo "the data gate holds the live data (already told)"; exit 0; fi
+          if [ -z "$built" ]; then
+            MSG="The live status.json cannot be read after this run: $RUN"
+          else
+            age=$(( ($(date +%s) - built) / 3600 ))
+            [ "$age" -ge 11 ] || { echo "live data is ${age}h old"; exit 0; }
+            MSG="**Live data is ${age}h old** after this run; a person needs to look: $RUN"
+          fi
+          echo "$MSG"
+          [ -n "$HOOK" ] && curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c}')" "$HOOK" || true
+
+  # A job stopped at its time limit ends "cancelled", not "failed": it is told too (2026-12-22, nobody was).
+  alert:
+    needs: [ref, verdict, data, site, web-unit, sync-unit, sync-e2e, web-e2e, pipeline, pages, data-fallback, site-fallback, pages-fallback, deploy, mark]
+    if: ${{ always() && (failure() || contains(needs.*.result, 'cancelled')) && needs.ref.outputs.discord == 'true' && !inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -1099,8 +1218,12 @@ jobs:
           DATA: ${{ needs.data-fallback.result }}
           DUE: ${{ needs.data-fallback.outputs.deploy }}
           DEPLOY: ${{ needs.deploy.result }}
+          STOPPED: ${{ contains(needs.*.result, 'cancelled') }}
+          FAILED: ${{ contains(needs.*.result, 'failure') }}
         run: |
-          if [ "$TESTED" = true ] || [ "$PASSED" = true ]; then
+          if [ "${STOPPED:-}" = true ] && [ "${FAILED:-}" != true ]; then
+            MSG="A job was stopped at its time limit (or the run was cancelled), the site keeps the last good data: $RUN"
+          elif [ "$TESTED" = true ] || [ "$PASSED" = true ]; then
             MSG="Refresh or deploy failed, the site keeps the last good data: $RUN"
           elif [ -z "$SHIP" ]; then
             MSG="Tests fail on main ${SHA:0:7} and no earlier tested commit was found: nothing is deployed and the data is not refreshed until main passes: $RUN"

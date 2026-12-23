@@ -1,0 +1,82 @@
+# Card names per language, fetched whole when the stored copy is over a week old. The deploy's data job never does this
+# (NAMES_WHOLE_FETCH=defer in ci.yml): the search takes about 25 minutes and used to push a deploy past its time limit.
+# It runs daily and does nothing while the names are fresh, so a lost or failed run is made up the next day.
+name: Names refresh
+on:
+  schedule:
+    - cron: "50 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: fetch again even when the stored names are fresh
+        type: boolean
+        default: false
+
+permissions: {} # the checkout uses the deploy key; the cache needs no token permission
+
+concurrency:
+  group: names-refresh
+  cancel-in-progress: false
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: pipeline/uv.lock
+      - id: day
+        run: echo "d=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # The data job's files are only read here (the card bulk files). The names live in their own cache, which only this
+      # job writes; the data job takes them from there (names-adopt).
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: pipeline/data
+          key: pipeline-data-${{ steps.day.outputs.d }}-names-none
+          restore-keys: |
+            pipeline-data-${{ steps.day.outputs.d }}-
+            pipeline-data-
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: pipeline/card-names
+          key: card-names-none
+          restore-keys: card-names-
+      - name: Fetch the names
+        working-directory: pipeline
+        env:
+          NAMES_BUDGET_SECONDS: "2700"
+          FORCE: ${{ inputs.force == true && '--force' || '' }}
+        run: |
+          set -o pipefail
+          uv sync --locked
+          mkdir -p data card-names
+          uv run python -m sideboard_sage_pipeline names-adopt card-names data
+          # The stored "ran out of time" mark is for the deploy path; this job has the room, so it starts without it.
+          [ -f data/names-fetched.json ] && jq 'with_entries(select(.key | endswith("#cut") | not))' data/names-fetched.json > names-fetched.tmp && mv names-fetched.tmp data/names-fetched.json || true
+          uv run python -m sideboard_sage_pipeline cards
+          state() { find card-names -type f -exec sha256sum {} + | sort | sha256sum; }
+          before=$(state)
+          uv run python -m sideboard_sage_pipeline names $FORCE | tee names.log
+          uv run python -m sideboard_sage_pipeline names-adopt data card-names
+          [ "$(state)" = "$before" ] || echo "changed=true" >> "$GITHUB_ENV"
+          # A failed search keeps the old copy and exits 0; here that is a failure, or it would stay green for weeks.
+          if grep -q -E "ran out of its time budget|could not read .*(card names|rules text) from Scryfall" names.log; then echo "::error::the card names were not fetched whole"; exit 1; fi
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ always() && env.changed == 'true' }}
+        with:
+          path: pipeline/card-names
+          key: card-names-${{ github.run_id }}
+      - name: Tell Discord when the refresh failed
+        if: failure()
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$HOOK" ] && curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "Card names refresh failed: $RUN" '{content:$c}')" "$HOOK" || true
