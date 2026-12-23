@@ -9,7 +9,8 @@ name: Column film
 # scheduled publish soon after set-up (never 00:00 to 07:00 JST; owner 2026-12-17) and set up with thumbnail, tags, captions and playlist. The last step prints
 # "film-coverage: N columns unpublished" and turns the run red while a column older than 3 days still has a film not
 # public; the deploy never waits for this workflow. Without the three YOUTUBE_* secrets the upload steps print a notice
-# and do nothing.
+# and do nothing. The `thumbs` input also redraws the thumbnails of that many long films already up and sets them, and
+# nothing else (thumbnails.set only; Issue #875); it needs no film owed and renders no video.
 on:
   schedule:
     - cron: "40 4 * * *"
@@ -17,6 +18,10 @@ on:
     inputs:
       hold:
         description: "Video ids to take back to private with no publish time (space-separated; never deletes)"
+        required: false
+        default: ""
+      thumbs:
+        description: "How many live long-film thumbnails to replace with the current design (a number; 1 for a trial)"
         required: false
         default: ""
 
@@ -46,6 +51,7 @@ jobs:
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: python3 video/scripts/upload.py hold $HOLD # each id is checked against the video-id shape before use
       - name: Check the uploads, schedule the held ones, put the public films on their column pages
+        if: ${{ inputs.thumbs == '' }} # it can give a held film its publish time, which a thumbnail run must never do
         continue-on-error: true # a YouTube hiccup here never stops today's films
         env:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
@@ -54,23 +60,24 @@ jobs:
         run: python3 video/scripts/upload.py promote
       - name: The films still owed, newest column first
         id: pick
+        if: ${{ inputs.thumbs == '' }} # a thumbnail run renders and uploads no film
         run: |
           python3 video/scripts/coverage.py --todo --max 8 > "$RUNNER_TEMP/todo.tsv"  # film-queue.sh renders at most 3 of them
           cat "$RUNNER_TEMP/todo.tsv"
           if [ -s "$RUNNER_TEMP/todo.tsv" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; fi
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-        if: steps.pick.outputs.any == 'true'
+        if: ${{ steps.pick.outputs.any == 'true' || inputs.thumbs != '' }}
         with:
           package_json_file: apps/web/package.json
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
-        if: steps.pick.outputs.any == 'true'
+        if: ${{ steps.pick.outputs.any == 'true' || inputs.thumbs != '' }}
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Fonts, voices and a browser for the stills
         id: setup
-        if: steps.pick.outputs.any == 'true'
+        if: ${{ steps.pick.outputs.any == 'true' || inputs.thumbs != '' }}
         run: |
           (cd apps/web && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright install --with-deps chromium)
           bash video/scripts/film-setup.sh | tee "$RUNNER_TEMP/setup.log"
@@ -108,6 +115,34 @@ jobs:
           set -o pipefail
           [ -f "$RUNNER_TEMP/rendered.tsv" ] || exit 0
           python3 video/scripts/upload.py drain "$RUNNER_TEMP/rendered.tsv" | tee "$RUNNER_TEMP/upload.log"
+      - name: Draw the new thumbnails of films already up (from their columns, no video)
+        id: thumbs
+        if: ${{ !cancelled() && inputs.thumbs != '' && steps.setup.outcome == 'success' }} # no fonts: nothing is marked
+        timeout-minutes: 15
+        env:
+          THUMBS: ${{ inputs.thumbs }}
+        run: |
+          case "$THUMBS" in *[!0-9]*) echo "::error::thumbs takes a number"; exit 1 ;; esac
+          python3 video/scripts/upload.py thumbs --list --max "$THUMBS" > "$RUNNER_TEMP/thumbs.txt"
+          if [ ! -s "$RUNNER_TEMP/thumbs.txt" ]; then echo "no thumbnail to replace, or no quota left today"; exit 0; fi
+          mapfile -t films < "$RUNNER_TEMP/thumbs.txt"
+          uv run -q --with numpy --with pillow python video/scripts/thumb.py --columns "${films[@]}" || echo "::warning::some films have no redraw that passes; they keep the thumbnail they have"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && inputs.thumbs != '' }}
+        with: # the run draws and sets in one go: keep what it sends, so it can be looked at
+          name: column-thumbs-${{ github.run_id }}
+          path: video/renders/column-*-16x9.thumb.*
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Set them (thumbnails.set only; a film that is refused keeps the one it has)
+        if: ${{ !cancelled() && steps.thumbs.outcome == 'success' }}
+        timeout-minutes: 15 # the upload record is committed after this step, so it must never run the job out of time
+        env:
+          THUMBS: ${{ inputs.thumbs }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python3 video/scripts/upload.py thumbs --max "$THUMBS"
       - name: The run's health (video/renders/video-health.json, not committed; coverage.health)
         if: ${{ !cancelled() }}
         run: python3 video/scripts/coverage.py --health video/renders/video-health.json | tee "$RUNNER_TEMP/health.txt"
@@ -162,7 +197,7 @@ jobs:
           MSG="**Column film: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       - name: Film coverage (red while a column older than 3 days has a film not public)
-        if: always()
+        if: ${{ always() && inputs.thumbs == '' }} # a thumbnail run is about pictures: films owed are the daily run's
         env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
