@@ -75,7 +75,7 @@ jobs:
           drop() {
             rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"
             rm -f public/media/s/"$SLUG".*
-            git checkout -- content/articles/card-images.json content/articles/card-facts.json public/media/quality.json
+            git checkout -- content/articles/card-images.json content/articles/card-colors.json content/articles/card-facts.json public/media/quality.json
             echo "::warning::daily column $SLUG withheld by a web column check"
             printf '### Daily column withheld\n\n%s was withheld by a web column check (the private queue names it). Nothing was committed; the next run tries again.\n' "$SLUG" >> "$GITHUB_STEP_SUMMARY"
             echo "withheld=$1" >> "$GITHUB_OUTPUT"

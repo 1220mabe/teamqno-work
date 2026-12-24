@@ -80,7 +80,7 @@ jobs:
         env:
           SLUG: ${{ steps.column.outputs.slug }}
         run: |
-          drop() { rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg" public/media/s/"$SLUG".*; git checkout -- content/articles/card-images.json public/media/quality.json; echo "::warning::analyst column $SLUG dropped: $1"; }
+          drop() { rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg" public/media/s/"$SLUG".*; git checkout -- content/articles/card-images.json content/articles/card-colors.json public/media/quality.json; echo "::warning::analyst column $SLUG dropped: $1"; }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile || { drop "install failed"; exit 0; }
           # The same list as the daily column job: a column main's own checks would refuse must never be committed.
           TESTS=$(sed -n 's/^run \([^ ]*\).*/\1/p' scripts/column-checks.txt | tr -d '\r')
