@@ -1,6 +1,7 @@
 # Card names per language, fetched whole when the stored copy is over a week old. The deploy's data job never does this
-# (NAMES_WHOLE_FETCH=defer in ci.yml): the search takes about 25 minutes and used to push a deploy past its time limit.
-# It runs daily and does nothing while the names are fresh, so a lost or failed run is made up the next day.
+# (NAMES_WHOLE_FETCH=defer in ci.yml): the search takes up to 50 minutes and used to push a deploy past its time limit.
+# It runs daily and does nothing while the names are fresh, so a lost run is made up the next day. A run cut in the
+# rules text is not: the names count as fresh, and the text waits for the next weekly fetch.
 name: Names refresh
 on:
   schedule:
@@ -51,7 +52,7 @@ jobs:
       - name: Fetch the names
         working-directory: pipeline
         env:
-          NAMES_BUDGET_SECONDS: "2700"
+          NAMES_BUDGET_SECONDS: "3600"
           FORCE: ${{ inputs.force == true && '--force' || '' }}
         run: |
           set -o pipefail

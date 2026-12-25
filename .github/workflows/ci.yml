@@ -601,7 +601,7 @@ jobs:
         env:
           TOPDECK_API_KEY: ${{ secrets.TOPDECK_API_KEY }}
           SPICERACK_API_KEY: ${{ secrets.SPICERACK_API_KEY }}
-          NAMES_WHOLE_FETCH: defer # the whole card-name refetch (25 min) belongs to names-refresh.yml, never to a deploy
+          NAMES_WHOLE_FETCH: defer # the whole card-name refetch (over 45 min) belongs to names-refresh.yml, never to a deploy
         run: |
           uv sync --locked
           # What is live now: the banned lists (a ban is a difference from them) and the Journal reports (a ban report
