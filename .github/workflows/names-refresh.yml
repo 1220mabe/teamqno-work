@@ -1,7 +1,7 @@
 # Card names per language, fetched whole when the stored copy is over a week old. The deploy's data job never does this
 # (NAMES_WHOLE_FETCH=defer in ci.yml): the search takes up to 50 minutes and used to push a deploy past its time limit.
-# It runs daily and does nothing while the names are fresh, so a lost run is made up the next day. A run cut in the
-# rules text is not: the names count as fresh, and the text waits for the next weekly fetch.
+# It runs daily and does nothing while the names are fresh, so a lost run is made up the next day. So is a run cut in the
+# rules text: the text is marked as partial (names.mark_text) and fetched again although the names are fresh.
 name: Names refresh
 on:
   schedule:

@@ -205,6 +205,8 @@ jobs:
     if: ${{ needs.ref.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      SBS_WORKERS: 4 # vitest and eslint: one per core of the runner, which has nothing else to do
     defaults:
       run:
         working-directory: apps/web
@@ -224,6 +226,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      # The type check of the site: the `site` job's build leaves it to this step (TYPES_APART), so it never holds up the
+      # browser tests. `verdict` needs this job as it needs them.
+      - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm typecheck
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm lint
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm test
 
@@ -323,6 +328,8 @@ jobs:
           NEXT_PUBLIC_SYNC_ENABLED: ${{ vars.SYNC_ENABLED }}
           # Service worker kill switch (docs/DEPLOY.md, "Service worker"): the repository variable SW_OFF=1 ships a worker that removes itself.
           NEXT_PUBLIC_SW_OFF: ${{ vars.SW_OFF }}
+          # `web-unit` checks the types of this commit (a commit that passed before had them checked then).
+          TYPES_APART: "1"
       - if: ${{ needs.ref.outputs.candidate != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:

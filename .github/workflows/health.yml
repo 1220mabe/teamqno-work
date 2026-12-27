@@ -292,6 +292,40 @@ jobs:
           MSG="**X posting: no post booked for 18 hours** (newest: ${newest:-none})"$'\n'"Check the latest CI run's Buffer step, the BUFFER_TOKEN secret and docs/OPERATIONS.md."
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
 
+      # Results that never reached X (Issue #684): one still open past its window means no posting run looked at it in time.
+      # Read-only: the ledger above and a sparse checkout of the script; ids and times only, once a day like the step above.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: vars.BUFFER_POSTING != 'off'
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: |
+            apps/web/scripts/x-missing.mjs
+            apps/web/src/lib
+            apps/web/src/config
+            apps/web/src/data
+            apps/web/package.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        if: vars.BUFFER_POSTING != 'off'
+        with:
+          node-version: 24
+      - name: Results missing from X
+        if: vars.BUFFER_POSTING != 'off'
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          { [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_TRIGGERING_ACTOR" != "github-actions[bot]" ]; } || [ "$(date -u +%H)" -lt 6 ] || exit 0 # a watchdog start (runner/watchdog.yml) behaves like the schedule
+          rc=0
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON source/apps/web/scripts/x-missing.mjs --ledger buffer-ledger/ledger.json --out missing.txt || rc=$?
+          [ "$rc" -ne 0 ] || exit 0
+          if [ "$rc" -eq 10 ]; then body=$(head -c 1400 missing.txt); else body="- The check itself failed; see the run."; fi
+          MSG="**Results missing from X**"$'\n'"$body"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [ -z "$HOOK" ] || curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
+          exit 1
+
   # Column films stall silently too (owner 2026-12-22: YouTube must never stop; Issue #724). The film ledger in the
   # source repo (video/uploads.json) stamps every upload; when the newest of a window column is more than 30 hours old
   # while a column of the last 2 days still has a film not published (video/scripts/coverage.py --watchdog: exit 10 is

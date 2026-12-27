@@ -45,6 +45,8 @@ jobs:
           COLUMN_DRAFT_PROVIDER: workersai
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          COLUMN_EDITOR: ${{ vars.COLUMN_EDITOR }}
         run: |
           uv sync --locked
           uv run python -m sideboard_sage_pipeline cards
@@ -81,6 +83,8 @@ jobs:
             echo "withheld=$1" >> "$GITHUB_OUTPUT"
           }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile || { drop "install failed"; exit 0; }
+          # The film reads the column's figure too (a pipeline test, so not in the web list): one it cannot lay out turns main red.
+          (cd "$GITHUB_WORKSPACE/pipeline" && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run pytest -q tests/test_column_film.py -k daily_column_figure) || { drop "the column's figure cannot be filmed"; exit 0; }
           TESTS=$(sed -n 's/^run \([^ ]*\).*/\1/p' scripts/column-checks.txt | tr -d '\r')
           [ -n "$TESTS" ] || { drop "no web column checks are listed"; exit 0; }
           bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run $TESTS --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/column-tests.json" || { drop "a web column test failed: $(jq -r '[.testResults[] | select(.status != "passed") | .name | sub(".*/apps/web/"; "")] | join(", ") | if . == "" then "unknown" else . end' "$RUNNER_TEMP/column-tests.json" 2>/dev/null || echo unknown)"; exit 0; }
@@ -255,6 +259,8 @@ jobs:
         env:
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          COLUMN_EDITOR: ${{ vars.COLUMN_EDITOR }}
         run: |
           uv sync --locked
           uv run python -m sideboard_sage_pipeline.column_bench shadow --plan | tee "$RUNNER_TEMP/bench.log"

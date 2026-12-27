@@ -5,8 +5,9 @@ name: Predictions
 # player names. It reads the metagame files the site serves (so the call is what visitors saw) after CI's 02:20 run and
 # before Calibrate (03:20). The same files then score every call whose week is over (`predictions-score`): one
 # <format>-scored.json each, written once in the same manifest and never re-scored, and the running totals in
-# data/predictions.json. At the same run it freezes the 75's outcome lists once from the served event pages of the same
-# build (<format>-outcome.json.gz), and writes the 75 score (<format>-scored-75.json) once its minimums are fixed. It commits only those; nothing in ci.yml reads them, so it can never block a deploy, and the
+# data/predictions.json. The run also refreshes the kept rows of data/carried_cards.json (card pages that outlive their
+# card; the next build reads that file). At the same run it freezes the 75's outcome lists once from the served event pages of the same
+# build (<format>-outcome.json.gz), and writes the 75 score (<format>-scored-75.json) once its minimums are fixed. It commits only those; a build reads none of them but carried_cards.json, whose damage costs only the carried pages, so it can never block a deploy, and the
 # save and the score never fail (a missing or stale file skips that format with a warning); only a broken setup (uv,
 # the checkout) fails the job, which skips the commit and tells Discord. A manual run saves only the formats the
 # scheduled run did not (an existing file is never replaced). See docs/DEPLOY.md, History, and docs/ALGORITHM.md,
@@ -72,6 +73,23 @@ jobs:
           log="$RUNNER_TEMP/score.log"
           uv run python -m sideboard_sage_pipeline predictions-score --metagame "$RUNNER_TEMP/meta" --tournaments "$tour" --trigger "$TRIGGER" >"$log" 2>&1 || echo "predictions: the score stopped early"
           grep -E '^predictions' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+      # The card pages kept after their card left the counted ones (data/carried_cards.json): each named card's last
+      # counted row is refreshed from the served card-stats files, weekly, so it is dated when the card really left.
+      - name: Keep the numbers of the carried card pages
+        continue-on-error: true
+        timeout-minutes: 4
+        working-directory: pipeline
+        run: |
+          stats="$RUNNER_TEMP/card-stats"
+          mkdir -p "$stats"
+          for f in $(uv run python -m sideboard_sage_pipeline.formats); do
+            for part in "" -0 -1 -2 -3; do
+              curl -fsS --max-time 30 --retry 3 "https://sideboard-sage.pages.dev/api/v1/card-stats/$f$part.json" -o "$stats/$f$part.json" || rm -f "$stats/$f$part.json"
+            done
+          done
+          log="$RUNNER_TEMP/carry.log"
+          uv run python -m sideboard_sage_pipeline carry-cards --stats "$stats" >"$log" 2>&1 || echo "carry-cards: stopped early"
+          grep -E '^carry-cards' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
       - name: Commit the new calls and scores
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
@@ -81,8 +99,9 @@ jobs:
           find history/predictions -name '*.tmp' -delete 2>/dev/null || true # a crashed atomic write is never committed
           git add -A history/predictions 2>/dev/null || true
           git add data/predictions.json 2>/dev/null || true # its own add: a missing file must not drop the scores above
+          git add data/carried_cards.json 2>/dev/null || true
           if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
-          git commit -q -m "data: this week's prediction calls and scores in history/predictions"
+          git commit -q -m "data: this week's prediction calls and scores, and the carried card rows"
           # The read key used for the checkout cannot push. The write key exists only in this step and is deleted at the end.
           umask 077
           printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"

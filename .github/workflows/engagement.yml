@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "20 2 * * *"
   workflow_dispatch:
+    inputs:
+      as_schedule:
+        description: act like the nightly run (the watchdog's start), so the templates are ranked on Mondays only
+        type: boolean
+        default: false
 
 permissions: {} # the checkout and the push use the deploy keys; nothing here needs the workflow token
 
@@ -57,7 +62,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           ENGAGEMENT_AUTO_APPLY: ${{ vars.ENGAGEMENT_AUTO_APPLY }}
         run: |
-          if [ "$(date -u +%u)" = "1" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then pnpm engagement --rank; fi
+          if [ "$(date -u +%u)" = "1" ] || { [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.as_schedule }}" != "true" ]; }; then pnpm engagement --rank; fi
       # CI keeps the Buffer run ledger in the Actions cache (runner/ci.yml, "Restore Buffer ledger"). Read here only, never
       # saved: the rollup counts the week's X posts per kind from it (Issue #768); a miss keeps the stored counts.
       - name: Restore Buffer ledger
