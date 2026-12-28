@@ -1,7 +1,8 @@
 name: Daily column
 
 # Daily, before the two-hourly build: write one column from the newest day's data when an angle passes its
-# evidence floor and every gate (Issue #364, docs/OPERATIONS.md). A quiet day writes nothing and the job still succeeds.
+# evidence floor and every gate (Issue #364, docs/OPERATIONS.md). When every draft is refused, the pipeline composes the
+# day's column with no model (docs/ADSENSE.md, "The last resort"): a gate never leaves a day without one.
 # It commits only the column's files; the next scheduled build ships them, so this job can never block a deploy.
 on:
   schedule:
@@ -20,7 +21,7 @@ concurrency:
 jobs:
   column:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120 # the last resort may compose and check three more columns
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -34,13 +35,15 @@ jobs:
           node-version: 24
       - name: Write the column (fetches the recent days first; a failed source only means fewer events)
         id: column
+        timeout-minutes: 40 # a hang ends this step, never the job: the last resort still runs
+        shell: bash # pipefail: a crash of the pipeline fails the step and is told, whatever stands in the end
         working-directory: pipeline
         env:
           TOPDECK_API_KEY: ${{ secrets.TOPDECK_API_KEY }}
           SPICERACK_API_KEY: ${{ secrets.SPICERACK_API_KEY }}
           # Issue #467, #723: off | shadow | publish. shadow keeps the whole-column draft for the blind read below and
-          # publishes nothing the gates refuse; publish writes only a draft that passes every gate (G1 to G10) and never
-          # the template in its place (docs/specs/daily-column.md). Any failure writes nothing.
+          # publishes nothing the gates refuse; publish writes a draft that passes every gate (G1 to G10), and when none
+          # does, the last resort's column, marked and out of search (docs/specs/daily-column.md).
           COLUMN_DRAFTING: publish
           COLUMN_DRAFT_PROVIDER: workersai
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
@@ -50,61 +53,68 @@ jobs:
         run: |
           uv sync --locked
           uv run python -m sideboard_sage_pipeline cards
+          touch "$RUNNER_TEMP/ready"
           uv run python -m sideboard_sage_pipeline daily-column --fetch --column | tee "$RUNNER_TEMP/column.log"
           slug=$(sed -n 's/^daily-column: wrote \([a-z0-9-]*\) .*/\1/p' "$RUNNER_TEMP/column.log")
           echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          # the day's second run finds the column already written, or found nothing better than its last resort: nothing more to do
+          ! grep -q "^daily-column: today's column is already written" "$RUNNER_TEMP/column.log" || echo "already=1" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-        if: steps.column.outputs.slug != ''
+        if: ${{ !cancelled() && steps.column.outputs.already == '' }}
         with:
           package_json_file: apps/web/package.json
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
-        if: steps.column.outputs.slug != ''
+        if: ${{ !cancelled() && steps.column.outputs.already == '' }}
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
       # Every web test that reads the columns (apps/web/scripts/column-checks.txt, Issue #723): a column any of them
-      # refuses is withheld, never committed, since main's own checks would refuse it and stop the deploy. The next run
-      # tries again. The list lives in the source repo, so adding a test there needs no change here.
+      # refuses is withheld, never committed, since main's own checks would refuse it and stop the deploy; the next step
+      # writes another. The list lives in the source repo, so adding a test there needs no change here.
       - name: Check the column against every web test that reads the columns, and draw its thumbnails; withhold it on any failure
         id: checks
         if: steps.column.outputs.slug != ''
         continue-on-error: true
-        working-directory: apps/web
+        timeout-minutes: 15
         env:
           SLUG: ${{ steps.column.outputs.slug }}
         run: |
-          drop() {
-            rm -f "content/articles/$SLUG.md" "content/articles/$SLUG.ja.md" "content/articles/$SLUG.trace.json" public/media/"$SLUG".png public/media/"$SLUG".ja.png "public/media/fig-$SLUG.svg"
-            rm -f public/media/s/"$SLUG".*
-            git checkout -- content/articles/card-images.json content/articles/card-colors.json content/articles/card-facts.json public/media/quality.json
-            echo "::warning::daily column $SLUG withheld by a web column check"
-            printf '### Daily column withheld\n\n%s was withheld by a web column check (the private queue names it). Nothing was committed; the next run tries again.\n' "$SLUG" >> "$GITHUB_STEP_SUMMARY"
-            echo "withheld=$1" >> "$GITHUB_OUTPUT"
-          }
-          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm install --frozen-lockfile || { drop "install failed"; exit 0; }
-          # The film reads the column's figure too (a pipeline test, so not in the web list): one it cannot lay out turns main red.
-          (cd "$GITHUB_WORKSPACE/pipeline" && bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run pytest -q tests/test_column_film.py -k daily_column_figure) || { drop "the column's figure cannot be filmed"; exit 0; }
-          TESTS=$(sed -n 's/^run \([^ ]*\).*/\1/p' scripts/column-checks.txt | tr -d '\r')
-          [ -n "$TESTS" ] || { drop "no web column checks are listed"; exit 0; }
-          bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec vitest run $TESTS --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/column-tests.json" || { drop "a web column test failed: $(jq -r '[.testResults[] | select(.status != "passed") | .name | sub(".*/apps/web/"; "")] | join(", ") | if . == "" then "unknown" else . end' "$RUNNER_TEMP/column-tests.json" 2>/dev/null || echo unknown)"; exit 0; }
-          # A drawing that fails or is refused gives way to the generic image; only a column even that cannot carry is withheld.
-          bash "$GITHUB_WORKSPACE/scripts/draw-column-thumbs.sh" "$SLUG" || { drop "the picture check failed"; exit 0; }
+          if bash scripts/check-daily-column.sh "$SLUG"; then echo "passed=$SLUG" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "withheld=$(head -n 1 "$RUNNER_TEMP/withheld.txt" 2>/dev/null || echo unknown)" >> "$GITHUB_OUTPUT"
+      # No gate leaves a day without a column (owner 2026-12-28): withheld here, or a run that stopped before its own last
+      # resort, the day gets a column composed with no model, judged by the same checks.
+      - name: Write another column with no model when none stands
+        id: last
+        if: ${{ !cancelled() && steps.column.outputs.already == '' && steps.checks.outputs.passed == '' }}
+        continue-on-error: true
+        timeout-minutes: 50
+        env:
+          TOPDECK_API_KEY: ${{ secrets.TOPDECK_API_KEY }}
+          SPICERACK_API_KEY: ${{ secrets.SPICERACK_API_KEY }}
+          SLUG: ${{ steps.column.outputs.slug }}
+        run: bash scripts/last-resort-column.sh "$SLUG"
       - name: Tell Discord when the column was withheld
-        if: steps.checks.outputs.withheld != ''
+        if: ${{ !cancelled() && steps.column.outputs.slug != '' && steps.checks.outputs.passed == '' }}
         continue-on-error: true
         env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SLUG: ${{ steps.column.outputs.slug }}
-          WHY: ${{ steps.checks.outputs.withheld }}
+          WHY: ${{ steps.checks.outputs.withheld || 'its checks did not end' }}
+          LAST: ${{ steps.last.outputs.slug }}
+          ALREADY: ${{ steps.last.outputs.already }}
+          LAST_WHY: ${{ steps.last.outputs.why || 'the last resort did not end' }}
         run: |
           [ -n "$HOOK" ] || exit 0
-          MSG="**Daily column: withheld** $SLUG"$'\n'"$WHY"$'\n'"Nothing was committed; the next run tries again. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          THEN="In its place: $LAST (composed with no model, out of search)."
+          [ -z "$ALREADY" ] || THEN="The day's earlier column stays."
+          [ -n "$LAST$ALREADY" ] || THEN="**No column today**: the last resort wrote none either ($LAST_WHY)."
+          MSG="**Daily column: withheld** $SLUG"$'\n'"$WHY"$'\n'"$THEN Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
       # A day with no column must never be silent (Issue #723): the pipeline prints why (every wording refused, a source gave no
       # full answer, the budget, a title the gates refuse); the private queue gets those lines, never the site.
       - name: Tell Discord when no column was written today
-        if: steps.column.outputs.slug == ''
+        if: ${{ !cancelled() && steps.column.outputs.slug == '' && steps.last.outputs.slug == '' && steps.last.outputs.already == '' }}
         continue-on-error: true
         env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -124,9 +134,13 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: node scripts/column-shadow.mjs
       - name: Commit the column when it survived the checks
+        if: ${{ !cancelled() }}
         env:
           SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+          PASSED: ${{ steps.checks.outputs.passed || steps.last.outputs.slug }}
         run: |
+          # A column whose checks were cut off (a time limit, a lost process) was never judged: it goes.
+          bash scripts/check-daily-column.sh --unjudged "$PASSED"
           git config user.name "calibration-bot"
           git config user.email "calibration-bot@users.noreply.github.com"
           git add -A apps/web/content/articles apps/web/public/media
