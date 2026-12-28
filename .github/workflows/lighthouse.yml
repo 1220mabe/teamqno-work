@@ -36,8 +36,14 @@ jobs:
           mkdir -p raw
           for p in $PAGES; do
             n=$(echo "$p" | tr '/' '_')
-            npx --yes lighthouse@13.0.1 "$SITE$p" --quiet --only-categories=performance --output=json --output-path="raw/$n.json" \
-              --chrome-flags="--headless=new --no-sandbox" || true
+            # A page without a measured LCP is asked once more after a pause; the message then says why there is none.
+            for try in 1 2; do
+              npx --yes lighthouse@13.0.1 "$SITE$p" --quiet --only-categories=performance --output=json --output-path="raw/$n.json" \
+                --chrome-flags="--headless=new --no-sandbox" 2> "raw/$n.err" || true
+              cat "raw/$n.err"
+              jq -e '.audits["largest-contentful-paint"].numericValue' "raw/$n.json" > /dev/null 2>&1 && break
+              if [ "$try" = 1 ]; then sleep 30; fi
+            done
           done
       - name: Compare
         run: |
@@ -45,7 +51,7 @@ jobs:
           node - <<'JS'
           const fs = require("fs");
           const pages = {};
-          for (const f of fs.readdirSync("raw")) {
+          for (const f of fs.readdirSync("raw").filter((n) => n.endsWith(".json"))) {
             try {
               const r = JSON.parse(fs.readFileSync("raw/" + f));
               pages[f.replace(/\.json$/, "")] = {
@@ -61,9 +67,17 @@ jobs:
           const problems = [];
           const want = process.env.PAGES.split(" ").map((p) => p.replace(/\//g, "_"));
           const path = (k) => k.replace(/_/g, "/");
+          // Why a page has no numbers: Lighthouse's own error (a refused page, no paint, a page that hung), else its last line.
+          const read = (f) => { try { return fs.readFileSync("raw/" + f, "utf8"); } catch { return ""; } };
+          const why = (k) => {
+            let e; try { e = JSON.parse(read(k + ".json")).runtimeError; } catch {}
+            const refused = /Status code: (\d+)/.exec(e?.message ?? "")?.[1];
+            const said = refused ? `${e.code}, the site answered ${refused}` : e?.code ? `${e.code}: ${e.message}` : read(k + ".err").trim().split("\n").at(-1) || "Lighthouse wrote no report";
+            return said.replace(/\s+/g, " ").slice(0, 200);
+          };
           for (const k of want) {
             const c = pages[k];
-            if (!c) { problems.push(path(k) + ": no result"); continue; }
+            if (!c) { problems.push(`${path(k)}: no result (${why(k)})`); continue; }
             if (c.lcp > 4000) problems.push(`${path(k)}: LCP ${c.lcp} ms over 4000`);
             if (prev[k] && prev[k].score - c.score > 10) problems.push(`${path(k)}: score ${prev[k].score} to ${c.score}`);
           }
