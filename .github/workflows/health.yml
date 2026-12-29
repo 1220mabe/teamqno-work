@@ -129,6 +129,10 @@ jobs:
           watch = s.get("rules_watch", [])
           for line in watch:
               print(f"::warning::rules watch: {line}")
+              # The job that reads Hareruya's articles stopped finding lists (duty_watch.articles_line; owner 2026-12-27): a failure,
+              # because the step before it was silent for two months.
+              if line.startswith("duty: no ") and "from a Hareruya article" in line:
+                  problems.append(line)
           # The community deck dictionaries age: a new deck is "Other" until its card conditions are added. Above 20% of
           # a format's decks the owner is told with the rules watch (never a failure; Issue #358).
           for f in FORMATS:
