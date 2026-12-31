@@ -1,0 +1,291 @@
+name: Daily digest
+# Writes, checks and lands the day's roundup (docs/specs/daily-digest.md) with no person in the loop: a program
+# writes it from verified items, the lasting free tier of Workers AI (docs/PLAN.md) may reorder the words
+# of its English sentences, and the template sentences stand whenever the model is off, spent or refused. The note in the
+# private inbox arrives about 20:00 UTC; the edition is on main by about 21:00 and live after the CI run it starts.
+# It stands alone: no other job needs it, it commits only an edition that passed the whole gate, and a refusal ends with a
+# line on the private Discord. Every secret comes before anything the job installs or runs of the repository.
+on:
+  schedule:
+    - cron: "30 20 * * *" # half an hour after the note; 05:30 in Japan
+    - cron: "10 21 * * *" # a second chance when GitHub drops or delays the first; an edition already on main is not written twice
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: daily-digest
+  cancel-in-progress: false
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      day: ${{ steps.day.outputs.day }}
+      base: ${{ steps.day.outputs.base }}
+      written: ${{ steps.write.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      # The note: open Issues of the private inbox, read with a token that can read that repository's Issues only. No token,
+      # no note: the edition is written without one. The file stays on this machine; nothing of it is printed.
+      - name: Read the inbox
+        env:
+          GH_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/day"
+          [ -n "$GH_TOKEN" ] || { echo "no inbox token: no note"; exit 0; }
+          gh api 'repos/1220mabe/teamqno-inbox/issues?state=open&per_page=100' > "$RUNNER_TEMP/day/issues.json" 2>/dev/null || { rm -f "$RUNNER_TEMP/day/issues.json"; echo "the inbox could not be read: no note"; }
+      - name: Which day
+        id: day
+        run: |
+          DAY=$(TZ=Asia/Tokyo date +%F) # the edition is dated by the Japanese morning it is read in
+          if [ -e "data/digests/$DAY.json" ]; then echo "$DAY: the edition is on main"; exit 0; fi
+          { echo "day=$DAY"; echo "base=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        if: steps.day.outputs.day != ''
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        if: steps.day.outputs.day != ''
+        with:
+          node-version: 24
+      - name: Choose the day's items and write the edition
+        id: write
+        if: steps.day.outputs.day != ''
+        env:
+          DAY: ${{ steps.day.outputs.day }}
+          DIGEST_NOTE_AUTHORS: ${{ vars.DIGEST_NOTE_AUTHORS }} # more logins the note may come from
+        run: |
+          D="$RUNNER_TEMP/day"
+          bash scripts/quiet.sh bash scripts/digest.sh note "$DAY" "$D" > /dev/null
+          bash scripts/quiet.sh bash scripts/digest.sh desk "$DAY" "$D"
+          bash scripts/quiet.sh bash scripts/digest.sh write "$DAY" "$D"
+          rm -f "$D/note.txt" "$D/issues.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.write.outcome == 'success'
+        with:
+          name: digest-written
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            data/digests/${{ steps.day.outputs.day }}.json
+            ${{ runner.temp }}/day/draft-request.json
+  # The model: our English template sentences go out, sentences in the same words come back. This job installs nothing and
+  # runs no code of the repository but the Workers AI bridge (node built-ins only), so the Workers AI token stays apart.
+  # Off when the secrets are missing or the variable DIGEST_DRAFTING is "off"; any failure leaves no reply.
+  draft:
+    needs: write
+    if: needs.write.outputs.written == 'true' && vars.DIGEST_DRAFTING != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ref: ${{ needs.write.outputs.base }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false # files as well as folders
+          sparse-checkout: |
+            apps/web/src/lib
+            apps/web/scripts/column-bridge.mjs
+            apps/web/package.json
+            data/ai/column-ledger.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: digest-written
+          path: written
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: Ask Workers AI to reword the sentences
+        env:
+          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          [ -n "$CF_AI_TOKEN" ] && [ -n "$CF_ACCOUNT_ID" ] || { echo "no Workers AI secrets: the template sentences stand"; exit 0; }
+          req=$(find written -name draft-request.json | head -n 1)
+          [ -n "$req" ] || { echo "no request"; exit 0; }
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON apps/web/scripts/column-bridge.mjs < "$req" > "$RUNNER_TEMP/draft-reply.json" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digest-reply
+          retention-days: 1
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/draft-reply.json
+  gate:
+    needs: [write, draft]
+    if: ${{ !cancelled() && needs.write.outputs.written == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      passed: ${{ steps.gate.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ref: ${{ needs.write.outputs.base }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - name: Read the inbox
+        env:
+          GH_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/day"
+          [ -n "$GH_TOKEN" ] || exit 0
+          gh api 'repos/1220mabe/teamqno-inbox/issues?state=open&per_page=100' > "$RUNNER_TEMP/day/issues.json" 2>/dev/null || rm -f "$RUNNER_TEMP/day/issues.json"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: digest-written
+          path: written
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true # no reply: the template sentences stand
+        with:
+          name: digest-reply
+          path: reply
+      - name: Draw, compose and check it with the code it was written with
+        id: gate
+        continue-on-error: true # a refused edition is not published; the job stays green and `tell` says why
+        timeout-minutes: 25
+        env:
+          DAY: ${{ needs.write.outputs.day }}
+          DIGEST_NOTE_AUTHORS: ${{ vars.DIGEST_NOTE_AUTHORS }} # the writer's list: the gate reads the same note
+        run: | # quiet: this log is public
+          D="$RUNNER_TEMP/day"
+          exec 3>&1 > "$RUNNER_TEMP/digest.log" 2>&1
+          trap 'code=$?; grep -E "^digest: " "$RUNNER_TEMP/digest.log" | tail -n 8 | cut -c1-200 > "$RUNNER_TEMP/why.txt" || true; [ "$code" = 0 ] || { grep -q "Test Files .*failed" "$RUNNER_TEMP/digest.log" && echo "digest: a column check failed" >> "$RUNNER_TEMP/why.txt"; echo "::error title=Daily digest::not published (exit $code)" >&3; }' EXIT
+          # the edition's file only, a plain small file; everything it says is read again here from the sources themselves
+          got=$(find written -type f -name "$DAY.json" | head -n 1)
+          [ -n "$got" ] && [ "$(stat -c %s "$got")" -lt 1000000 ] || { echo "digest: the written file is missing"; exit 1; }
+          cp "$got" "data/digests/$DAY.json"
+          reply=$(find reply -type f -name draft-reply.json 2>/dev/null | head -n 1) || true
+          [ -n "$reply" ] && cp "$reply" "$D/draft-reply.json"
+          (cd apps/web && pnpm install --frozen-lockfile && pnpm exec playwright install --with-deps chromium)
+          bash scripts/digest.sh note "$DAY" "$D"
+          rm -f "$D/issues.json"
+          bash scripts/digest.sh desk "$DAY" "$D"
+          bash scripts/digest.sh draft "$DAY" "$D"
+          bash scripts/digest.sh build "$DAY" "$D"
+          bash scripts/digest.sh gate "$DAY" "$D"
+          rm -f "$D/note.txt"
+      # What passed, and nothing else: all of it is on the public site an hour later.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.gate.outcome == 'success'
+        with:
+          name: digest-drawn
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            data/digests/${{ needs.write.outputs.day }}.json
+            apps/web/content/articles/topics-${{ needs.write.outputs.day }}.md
+            apps/web/content/articles/topics-${{ needs.write.outputs.day }}.ja.md
+            apps/web/content/articles/card-colors.json
+            apps/web/content/articles/card-facts.json
+            apps/web/content/articles/card-images.json
+            apps/web/public/media/quality.json
+            apps/web/public/media/topics-${{ needs.write.outputs.day }}.png
+            apps/web/public/media/topics-${{ needs.write.outputs.day }}.ja.png
+            apps/web/public/media/fig-topics-${{ needs.write.outputs.day }}-*.svg
+            apps/web/public/media/s/topics-${{ needs.write.outputs.day }}.*.webp
+      # Gate lines only: our own words, item ids, card names and official addresses; never a word of the note.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.gate.outcome == 'failure'
+        with:
+          name: digest-why
+          retention-days: 1
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/why.txt
+  land:
+    needs: [write, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.passed == 'true' }} # a skipped draft job is no reason to skip
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # start the CI run that deploys it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ref: ${{ needs.write.outputs.base }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: digest-drawn
+          path: drawn
+      # The drawn files go onto the very commit the gate read (BASE), so card-*.json and quality.json carry exactly the
+      # gate's change; that commit is then rebased onto main, which merges them with whatever main gained meanwhile. A
+      # conflict ends the run (Discord); the second slot writes the edition again from the newer main.
+      - name: Commit what passed and rebase it onto main
+        env:
+          SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+          DAY: ${{ needs.write.outputs.day }}
+          BASE: ${{ needs.write.outputs.base }}
+        run: |
+          umask 077
+          printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+          trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          REMOTE=git@github.com:1220mabe/sideboard-sage.git
+          [ "$(git rev-parse HEAD)" = "$BASE" ] || { echo "not the gate's commit"; exit 1; }
+          [ -z "$(find drawn ! -type f ! -type d)" ] || { echo "not a plain file"; exit 1; }
+          root=$(find drawn -type d -name digests -path '*/data/digests' | head -n 1 | sed 's|/data/digests$||')
+          [ -n "$root" ] || { echo "no edition among the drawn files"; exit 1; }
+          while IFS= read -r f; do
+            case "$f" in
+              "data/digests/$DAY.json" | "apps/web/content/articles/topics-$DAY.md" | "apps/web/content/articles/topics-$DAY.ja.md") ;;
+              apps/web/content/articles/card-colors.json | apps/web/content/articles/card-facts.json | apps/web/content/articles/card-images.json | apps/web/public/media/quality.json) ;;
+              "apps/web/public/media/topics-$DAY.png" | "apps/web/public/media/topics-$DAY.ja.png" | "apps/web/public/media/fig-topics-$DAY-"*.svg | "apps/web/public/media/s/topics-$DAY".*.webp) ;;
+              *) echo "a file that is no part of an edition"; exit 1 ;;
+            esac
+            mkdir -p "$(dirname "$f")"
+            cp "$root/$f" "$f"
+            git add -- "$f"
+          done < <(cd "$root" && find . -type f | sed 's|^\./||')
+          rm -rf drawn
+          git config user.name "calibration-bot"
+          git config user.email "calibration-bot@users.noreply.github.com"
+          git commit -q -m "data: daily digest $DAY"
+          for attempt in 1 2 3 4; do
+            git fetch -q --depth=300 "$REMOTE" main
+            git rebase -q FETCH_HEAD || { git rebase --abort || true; echo "main changed the same lines meanwhile"; exit 1; }
+            if git push -q "$REMOTE" HEAD:main; then exit 0; fi
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - name: Start the CI run that deploys it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f as_schedule=true || echo "the next scheduled CI run deploys it"
+  tell:
+    needs: [write, gate, land]
+    if: ${{ !cancelled() && (failure() || needs.write.result == 'failure' || needs.gate.result == 'failure' || needs.land.result == 'failure' || (needs.write.outputs.day != '' && needs.write.outputs.written != 'true') || (needs.write.outputs.written == 'true' && needs.gate.outputs.passed != 'true') || (needs.gate.outputs.passed == 'true' && needs.land.result != 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: digest-why
+          path: why
+      - name: Tell the private Discord queue about a day with no edition, a refused one, or a fault of this job
+        continue-on-error: true
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DAY: ${{ needs.write.outputs.day }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          WHY=$(cat why/why.txt 2>/dev/null | head -c 1500) || true
+          MSG="**Daily digest: not published** $DAY"$'\n'"${WHY:-no reason was written (a day with nothing verified, or a fault): see the run}"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" > /dev/null || true
