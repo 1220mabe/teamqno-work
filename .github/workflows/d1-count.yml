@@ -58,7 +58,7 @@ jobs:
           week=$(printf '%s' "$out" | jq -r '.[0].results[0].week')
           active=$(printf '%s' "$out" | jq -r '.[0].results[0].active')
           for v in "$n" "$week" "$active"; do case "$v" in ''|*[!0-9]*) echo "no count"; exit 1;; esac; done
-          # Database size against the free 5 GB; from 3 GB the message says so (the limit stops writes, it never bills).
+          # Database size against the free 500 MB a database; from 300 MB the message says so (the limit stops writes, it never bills).
           size=$(printf '%s' "$out" | jq -r '.[0].meta.size_after // 0')
           mb=$((size / 1048576))
           # Retention: accounts signed in within the last 7 and 28 days (last_seen is a UTC day; today counts). A
@@ -67,11 +67,11 @@ jobs:
           note=''
           case "$seen" in [0-9]*) ;; *) seen="n/a"; note=$'\n'"- Seen: n/a until migrations/0001-last-seen.sql is applied.";; esac
           status=OK
-          if [ "$mb" -ge 3000 ]; then status="Over 3 GB"; note="$note"$'\n'"- Over 3 GB: lower the per-account caps or prune (docs/DEPLOY.md, Growth limits)."; fi
+          if [ "$mb" -ge 300 ]; then status="Over 300 MB"; note="$note"$'\n'"- Over 300 MB: lower the per-account caps or prune (docs/DEPLOY.md, Limits to remember)."; fi
           # Headline, then the numbers aligned in a code block (Discord has no tables). The fences stay in single quotes.
           msg=$(printf '**Accounts: %s**\n```\n%-28s %9s\n%-28s %9s\n%-28s %9s\n%-28s %9s\n%-28s %9s\n```' "$status" \
             "Accounts" "$n" "New in the last 7 days" "$week" "Activated (1+ synced record)" "$active" \
-            "Seen in the last 7 / 28 days" "$seen" "Database, MB of 5000" "$mb")
+            "Seen in the last 7 / 28 days" "$seen" "Database, MB of 500" "$mb")
           msg="$msg$note"
           echo "$msg"
           [ -n "$HOOK" ] && curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$msg" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
