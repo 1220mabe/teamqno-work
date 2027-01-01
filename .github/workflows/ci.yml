@@ -44,6 +44,10 @@ on:
         description: "Candidate: the public half of a one-off key (base64). The run gives back, sealed with it, which files each test read; only scripts/push-main.sh, which made the key, can open it"
         type: string
         default: ""
+      landing:
+        description: "Candidate of the landing queue (scripts/land-queue.sh): full = every test and the quick checks; data = the same without the browser shards, for a tested commit that only took in data from main"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -141,6 +145,7 @@ jobs:
         env:
           SHA: ${{ steps.sha.outputs.sha }}
           WANT: ${{ inputs.ref }}
+          LANDING: ${{ inputs.ref && inputs.landing || '' }}
           CANDIDATE: ${{ steps.mode.outputs.candidate }}
           HIT: ${{ steps.tested.outputs.cache-hit }}
           CAND_HIT: ${{ steps.passed-candidate.outputs.cache-hit }}
@@ -151,7 +156,9 @@ jobs:
           if [ "$CANDIDATE" = true ] && [ "$SHA" != "$WANT" ]; then echo "::error::checked out $SHA, not the candidate $WANT"; exit 1; fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           tested=false; promote=false
-          if [ "$HIT" = "true" ]; then tested=true
+          # The landing queue asks for tests that run now: it also tests main itself, to tell a red branch from a red main.
+          if [ -n "$LANDING" ]; then :
+          elif [ "$HIT" = "true" ]; then tested=true
           elif [ "$CAND_HIT" = "true" ]; then tested=true; [ "$CANDIDATE" = true ] || promote=true
           fi
           { echo "tested=$tested"; echo "promote=$promote"; } >> "$GITHUB_OUTPUT"
@@ -199,7 +206,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/backup-relay.mjs | tee -a "$GITHUB_STEP_SUMMARY"
-  # Fast checks, in parallel with the browser tests below.
+      - name: Start the landing queue when its own schedule was dropped
+        if: ${{ !cancelled() && vars.LANDING_ENABLED == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow land.yml --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [ "$busy" = 0 ]; then gh workflow run land.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; else echo "the landing queue is going"; fi
+      - name: Start the landing status when its own schedule was dropped
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          recent=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow land-status.yml --limit 5 --json createdAt --jq '[.[] | select((.createdAt | fromdateiso8601) > now - 10800)] | length')
+          if [ "$recent" = 0 ]; then gh workflow run land-status.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; else echo "the landing status ran in the last 3 hours"; fi
+  # Fast checks, in parallel with the browser tests below. A test of the landing queue reads no Actions cache in any of these jobs:
+  # all of them share the scope of the branch `candidates`, and an entry written by one branch's code could bend the next one's verdict.
   web-unit:
     needs: [ref]
     if: ${{ needs.ref.outputs.tested != 'true' }}
@@ -223,7 +245,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       # The type check of the site: the `site` job's build leaves it to this step (TYPES_APART), so it never holds up the
@@ -254,7 +276,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
           cache-dependency-path: apps/sync/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm typecheck
@@ -282,7 +304,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm exec playwright test -c playwright.sync.config.ts
@@ -312,11 +334,12 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
       # A candidate only reads this cache: the store is at its size cap, and a saved entry per candidate would push the
       # `tested-` fallback keys out (Issue #763).
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !inputs.landing }}
         with:
           path: apps/web/.next/cache
           key: next-${{ hashFiles('apps/web/pnpm-lock.yaml') }}-${{ hashFiles('apps/web/src/**') }}
@@ -348,7 +371,7 @@ jobs:
   # Check every page in a real browser against fixed test data. The runner already has Chrome.
   web-e2e:
     needs: [ref, site]
-    if: ${{ needs.ref.outputs.tested != 'true' }}
+    if: ${{ needs.ref.outputs.tested != 'true' && inputs.landing != 'data' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Every spec still runs, spread over ten runners: three took 13 to 23 minutes each (2716 tests, about 50 minutes of work,
@@ -373,13 +396,14 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       # The runner has no Japanese font; without one, /ja/ text is laid out as tofu and rewraps when the web font
       # arrives (CLS gate on /ja/trust/ and /ja/support/, Issue #563). Real readers always have a CJK system font.
       # The package is kept in the Actions cache: on 2026-12-23 the mirror took 23 minutes to serve it.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !inputs.landing }}
         id: cjk
         with:
           path: ~/cjk-deb
@@ -404,7 +428,7 @@ jobs:
       # Saved at once, not when the job ends: a red spec must not throw the download away. The matrix shards race for one
       # key; the losers only warn.
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: ${{ steps.cjk.outputs.cache-hit != 'true' && steps.font.outputs.kept == 'true' }}
+        if: ${{ !inputs.landing && steps.cjk.outputs.cache-hit != 'true' && steps.font.outputs.kept == 'true' }}
         with:
           path: ~/cjk-deb
           key: cjk-font-${{ runner.os }}-v1
@@ -413,6 +437,64 @@ jobs:
           name: site
           path: apps/web/out
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" pnpm e2e --shard=${{ matrix.shard }}
+
+  # What scripts/push-main.sh runs on the pusher's machine beside a candidate: the landing queue has no such machine. Read key
+  # only, like every job that runs a candidate's code; the queue itself (land.yml) runs none of it.
+  quick:
+    needs: [ref, site]
+    if: ${{ inputs.landing != '' && needs.ref.outputs.candidate == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          ref: ${{ needs.ref.outputs.sha }}
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: ${{ !inputs.landing && 'pnpm' || '' }}
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: ${{ !inputs.landing }}
+          cache-dependency-glob: pipeline/uv.lock
+      # The release-note guard and the stale-spec check compare with origin/main and skip on a shallow clone. Not by checkout's
+      # fetch-depth: that prints every branch name into this public log. The read key is gone before any code of the commit runs.
+      - name: Set up the history
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/rkey"
+          trap 'rm -f "$RUNNER_TEMP/rkey"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/rkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git fetch -q --no-tags --unshallow git@github.com:1220mabe/sideboard-sage.git "$(git rev-parse HEAD)" +refs/heads/main:refs/remotes/origin/main
+      # Downloads apart from the checks: one that fails here judges nothing (scripts/land-queue.sh, test_commit).
+      - name: Set up the packages
+        run: |
+          for a in web sync ci-dispatch; do (cd "apps/$a" && pnpm install --frozen-lockfile --silent); done
+          (cd pipeline && uv sync --locked -q)
+          uv run --with actionlint-py actionlint -version >/dev/null
+      # The page checks (`seo-heads`) read a build and skip without one.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: site
+          path: apps/web/out
+      - name: Quick checks
+        env:
+          SHA: ${{ needs.ref.outputs.sha }}
+        run: |
+          { git rev-parse -q --verify refs/remotes/origin/main && [ "$(git rev-parse --is-shallow-repository)" = false ]; } >/dev/null || { echo "FAILED no-main-to-compare-with"; exit 1; }
+          bash scripts/quiet.sh make check-quick
+          # A generated file the commit does not hold would be written now: the commit tested is then not the one that lands.
+          { [ "$(git rev-parse HEAD)" = "$SHA" ] && git diff --quiet HEAD --; } || { echo "FAILED generated-files-not-current"; exit 1; }
 
   pipeline:
     needs: [ref]
@@ -431,7 +513,7 @@ jobs:
           ref: ${{ needs.ref.outputs.sha }}
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
-          enable-cache: true
+          enable-cache: ${{ !inputs.landing }}
           cache-dependency-glob: pipeline/uv.lock
       - run: uv sync --locked
       - run: bash "$GITHUB_WORKSPACE/scripts/quiet.sh" uv run ruff check .
@@ -467,14 +549,25 @@ jobs:
       # The parameter backtest (Issue #269): the accepted PRIOR_MATCHES, HALF_LIFE_DAYS and LEAGUE_WEIGHT must still beat the
       # values they replaced on the frozen archived months (data/backtest_gate.json). Reads the card file the data job caches.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: ${{ !inputs.landing }}
         with:
           path: pipeline/data
           key: pipeline-data-none
           restore-keys: pipeline-data-
+      # A failed Scryfall download is a data problem, not a parameter change: main's deploy warns and goes on. A candidate stops: the
+      # landing reads job names, and a gate that did not run must not look like one that passed. In a step of its own, so that the
+      # landing queue sees that nothing was judged (scripts/land-queue.sh, test_commit) and blames no branch.
+      - name: Set up the card data
+        env:
+          CANDIDATE: ${{ needs.ref.outputs.candidate }}
+        run: |
+          [ -f data/cards.sqlite ] || uv run python -m sideboard_sage_pipeline cards || {
+            rm -f data/cards.sqlite
+            if [ "$CANDIDATE" = true ]; then echo "::error::no card data: the backtest gate cannot run; try the landing again"; exit 1; fi
+          }
       - name: Backtest gate for the tuned parameters
         run: |
-          # A failed Scryfall download is a data problem, not a parameter change: warn and let the deploy go on.
-          [ -f data/cards.sqlite ] || uv run python -m sideboard_sage_pipeline cards || { echo "::warning::backtest gate skipped: no card data"; exit 0; }
+          [ -f data/cards.sqlite ] || { echo "::warning::backtest gate skipped: no card data"; exit 0; }
           uv run python -m sideboard_sage_pipeline backtest-gate
 
   # The one gate: which commit this run deploys, and by which path. `head`: the newest commit, when it was tested before
@@ -1217,9 +1310,11 @@ jobs:
 
   # Remembers that every test passed for this commit, so the next runs skip them (and can fall back to it). A candidate
   # is remembered as `cand-<sha>` (`ref` says why); main reaching a passed candidate saves its `tested-` key here.
+  # Not for the landing queue: `verdict` does not know its job `quick`, and its runs start from the branch `candidates`, whose
+  # caches main cannot read. Main's next run tests such a commit once more, by itself.
   mark:
     needs: [ref, verdict]
-    if: ${{ !cancelled() && (needs.verdict.outputs.passed == 'true' || needs.ref.outputs.promote == 'true' && needs.verdict.outputs.via == 'head') }}
+    if: ${{ !cancelled() && !inputs.landing && (needs.verdict.outputs.passed == 'true' || needs.ref.outputs.promote == 'true' && needs.verdict.outputs.via == 'head') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

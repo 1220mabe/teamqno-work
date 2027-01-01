@@ -1,0 +1,105 @@
+name: Landing queue
+
+# Finished branches reach main without a person, a laptop or Claude (docs/DEPLOY.md, "Landing queue"). This job runs main's own
+# scripts/land-queue.sh: it merges the branches that declare themselves ready (landing/<topic>.json) onto main, starts ci.yml on the merge and
+# moves main only when every test passed. It holds the key that can write, so it runs no file of a waiting branch: their code
+# runs only in ci.yml's test jobs, which have the read key and start from the branch `candidates` of this repo: the Actions caches they can
+# write belong to that branch, so no deploy and no test of main ever reads one.
+# Off until the repository variable LANDING_ENABLED is true. Stop at once: create the branch claude/landing-stop in the source
+# repo (make landing-stop), or cancel the run here. A deploy is not its business: the next CI run ships the new main.
+# The owner's word: a run started by hand with `approve` = the full sha of a branch's tip (the status lists it) takes that one
+# commit although its paths are the owner's or it still waits for a look or a review. The whole test run stays the same.
+# The log is public: the script prints counts and short shas; names and reasons go to Discord and to the private repo's
+# branch claude/landing-status.
+on:
+  schedule:
+    - cron: "7,37 * * * *" # GitHub drops most slots; ci.yml's relay job starts it too
+  workflow_dispatch:
+    inputs:
+      approve:
+        description: "The owner's approval: full 40-character sha(s) of branch tips, one space between. Empty = the queue as on its schedule"
+        type: string
+        default: ""
+
+permissions: {}
+
+# One queue at a time. An approval has a group of its own: GitHub keeps one waiting run a group, and the half-hourly start would
+# replace it. The two may meet at main: the push is never forced, and the later one merges and tests again.
+concurrency:
+  group: ${{ inputs.approve && 'landing-approved' || 'landing' }}
+  cancel-in-progress: false
+
+jobs:
+  land:
+    if: ${{ vars.LANDING_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      actions: write # start and cancel ci.yml runs, read their jobs and logs
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          ref: main
+          persist-credentials: false
+      # No Actions cache of any kind in this job, not even for its own notes: the test jobs run branch code and can write any
+      # cache, a restored one can hold any file, and this job holds the key that writes.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: false
+      - name: Land what is ready
+        id: land
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+          LANDING_ENABLED: ${{ vars.LANDING_ENABLED }}
+          LAND_APPROVE: ${{ inputs.approve }}
+          LAND_ALERTS: ${{ runner.temp }}/land-alerts.txt
+        run: |
+          # The write key exists only in this step and is deleted at the end.
+          umask 077
+          printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+          unset SOURCE_WRITE_KEY
+          trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git remote set-url origin git@github.com:1220mabe/sideboard-sage.git
+          # Main's history only, and quietly: checkout's fetch-depth would print every branch name into this public log.
+          git fetch -q --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
+          bash scripts/land-queue.sh run | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      # A message that does not go out fails the run, so GitHub's own email follows. What is set aside stays listed (make landing).
+      - name: Tell Discord what was set aside and why
+        if: ${{ !cancelled() }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALERTS: ${{ runner.temp }}/land-alerts.txt
+        run: |
+          [ -s "$ALERTS" ] || exit 0
+          [ -n "$HOOK" ] || { echo "::error::no Discord webhook: the landing queue has something to say and nowhere to say it"; exit 1; }
+          send() {
+            [ -n "$1" ] || return 0
+            curl -fsS --retry 3 --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "**Landing queue: Needs a look** (all of it: make landing)$1" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK"
+          }
+          # Discord takes 2,000 characters: as many messages as it needs, none cut but a single line past 1,500.
+          part=""
+          while IFS= read -r line; do
+            line=$'\n'"- ${line:0:1500}"
+            if [ $(( ${#part} + ${#line} )) -gt 1800 ]; then send "$part"; sleep 1; part=""; fi
+            part="$part$line"
+          done < "$ALERTS"
+          send "$part"
+      - name: Tell Discord when the run failed
+        if: ${{ failure() || cancelled() }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**Landing queue: Failed or stopped**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true

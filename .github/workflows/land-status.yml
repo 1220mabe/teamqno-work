@@ -1,0 +1,82 @@
+name: Landing status
+
+# What is delivered and not on main, for every branch: shipped, in the queue, set aside, waiting for a person, never declared, each
+# with its age and the reason (docs/DEPLOY.md, "Landing queue"). Written to STATUS.md on the branch claude/landing-status of the
+# private repo; Discord hears once a day of anything declared ready for more than a day, whatever holds it up.
+# Apart from land.yml on purpose: it works with the queue switched off, stopped or broken. It tests, merges and moves nothing, and
+# runs main's own scripts/land-queue.sh only, never a file of a branch. The log is public: counts only.
+on:
+  schedule:
+    - cron: "22 * * * *" # GitHub drops most slots; ci.yml's relay job starts it when none ran for 3 hours
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: landing-status
+  cancel-in-progress: false
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: 1220mabe/sideboard-sage
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Look at every branch
+        env:
+          SOURCE_WRITE_KEY: ${{ secrets.SOURCE_WRITE_KEY }}
+          LANDING_ENABLED: ${{ vars.LANDING_ENABLED }}
+          LAND_ALERTS: ${{ runner.temp }}/land-alerts.txt
+        run: |
+          # The write key exists only in this step and is deleted at the end.
+          umask 077
+          printf '%s\n' "$SOURCE_WRITE_KEY" > "$RUNNER_TEMP/wkey"
+          unset SOURCE_WRITE_KEY
+          trap 'rm -f "$RUNNER_TEMP/wkey"' EXIT
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git remote set-url origin git@github.com:1220mabe/sideboard-sage.git
+          # Main's history only, and quietly: checkout's fetch-depth would print every branch name into this public log.
+          git fetch -q --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
+          bash scripts/land-queue.sh report | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      # A message that does not go out fails the run, so GitHub's own email follows.
+      - name: Tell Discord what sits unshipped
+        if: ${{ !cancelled() }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALERTS: ${{ runner.temp }}/land-alerts.txt
+        run: |
+          [ -s "$ALERTS" ] || exit 0
+          [ -n "$HOOK" ] || { echo "::error::no Discord webhook: the landing status has something to say and nowhere to say it"; exit 1; }
+          send() {
+            [ -n "$1" ] || return 0
+            curl -fsS --retry 3 --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "**Not on main yet** (all of it: make landing)$1" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK"
+          }
+          # Discord takes 2,000 characters: as many messages as it needs, none cut but a single line past 1,500.
+          part=""
+          while IFS= read -r line; do
+            line=$'\n'"- ${line:0:1500}"
+            if [ $(( ${#part} + ${#line} )) -gt 1800 ]; then send "$part"; sleep 1; part=""; fi
+            part="$part$line"
+          done < "$ALERTS"
+          send "$part"
+      - name: Tell Discord when the run failed
+        if: ${{ failure() || cancelled() }}
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          MSG="**Landing status: Failed**"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
