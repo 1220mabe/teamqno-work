@@ -20,7 +20,7 @@ concurrency:
 jobs:
   count:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20 # cancelled at 10 minutes every day from 2026-12-27 to 12-31, so the alarm never ran: one jobs call for each run, candidates included
     steps:
       - name: Count this month's deployments
         env:
@@ -28,12 +28,22 @@ jobs:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           LIMIT: ${{ vars.PAGES_BUILD_LIMIT || '500' }}
         run: |
-          since=$(date -u +%Y-%m-01)
-          n=0
-          for id in $(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?created=>=$since&per_page=100" --jq '.workflow_runs[].id'); do
-            d=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.name == "deploy" and .conclusion == "success")] | length' | awk '{s+=$1} END {print s+0}')
-            n=$((n + d))
+          # Candidate runs never deploy, so they are not asked about. A red run is: it may have shipped the last tested commit.
+          # Asked week by week: GitHub gives at most 1,000 runs for one question, candidates among them.
+          # It answers nothing at all for a range that ends on a day the month does not have.
+          month=$(date -u +%Y-%m); last=$(date -u -d "$month-01 +1 month -1 day" +%d); : > ids
+          for from in 01 08 15 22 29; do
+            [ "$((10#$from))" -le "$((10#$last))" ] || break
+            to=$(printf %02d $((10#$from + 6 > 10#$last ? 10#$last : 10#$from + 6)))
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?created=$month-$from..$month-$to&per_page=100" --jq '.workflow_runs[] | [.id, .display_title] | @tsv' > week
+            [ "$(wc -l < week)" -lt 1000 ] || { echo "::error::the runs of $month-$from cannot all be read"; exit 1; }
+            awk -F'\t' '$2 !~ /^CI \(candidate/ { print $1 }' week >> ids
           done
+          xargs -P 8 -I{} gh api "repos/$GITHUB_REPOSITORY/actions/runs/{}/jobs?per_page=100" --jq '[.jobs[] | select(.name == "deploy" and .conclusion == "success")] | length' < ids > counts
+          # Each answer is one digit, 1 when it deployed. Digits are counted, not lines: two calls side by side may end up on one line.
+          got=$(tr -cd 01 < counts)
+          [ "${#got}" = "$(wc -l < ids)" ] || { echo "::error::some runs could not be read"; exit 1; }
+          got=${got//0/}; n=${#got}
           pct=$((n * 100 / LIMIT))
           msg="Cloudflare Pages builds this month: $n of $LIMIT ($pct percent)."
           echo "$msg"
