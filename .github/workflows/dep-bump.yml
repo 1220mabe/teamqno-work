@@ -103,7 +103,7 @@ jobs:
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
           REMOTE=git@github.com:1220mabe/sideboard-sage.git
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if git push "$REMOTE" HEAD:main; then exit 0; fi
             git fetch --depth=1 "$REMOTE" main && git rebase --onto FETCH_HEAD HEAD~1 || exit 1
           done

@@ -102,7 +102,7 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/wkey -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
           REMOTE=git@github.com:1220mabe/sideboard-sage.git
           # A push to main during the run rejects ours: replay the one commit on the newest main and retry.
-          for attempt in 1 2 3 4; do
+          for _ in 1 2 3 4; do
             if git push -q "$REMOTE" HEAD:main; then rm -f "$RUNNER_TEMP/wkey"; exit 0; fi
             git fetch -q --depth=1 "$REMOTE" main && git rebase -q --onto FETCH_HEAD HEAD~1 || exit 1
           done

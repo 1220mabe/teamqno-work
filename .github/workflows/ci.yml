@@ -481,7 +481,7 @@ jobs:
         run: |
           for a in web sync ci-dispatch; do (cd "apps/$a" && pnpm install --frozen-lockfile --silent); done
           (cd pipeline && uv sync --locked -q)
-          uv run --with actionlint-py actionlint -version >/dev/null
+          uv run --with actionlint-py==1.7.12.25 --with shellcheck-py==0.9.0.6 actionlint -version >/dev/null
       # The page checks (`seo-heads`) read a build and skip without one.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -603,7 +603,7 @@ jobs:
           elif [ "$FORCE" = true ]; then
             rehearsal=true
             [ -n "$FALLBACK" ] && { ship="$FALLBACK"; via=fallback; }
-          elif [ "$TESTED" = true ] || [ "$passed" = true ]; then ship="$SHA"; via=head
+          elif [ "$TESTED" = true ] || [ "$passed" = true ]; then ship="$SHA"; via="head"
           elif [ -n "$FALLBACK" ] && [ "$FALLBACK" != "$SHA" ]; then ship="$FALLBACK"; via=fallback
           fi
           { echo "ship=$ship"; echo "via=$via"; echo "passed=$passed"; echo "rehearsal=$rehearsal"; } >> "$GITHUB_OUTPUT"
