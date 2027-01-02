@@ -214,10 +214,13 @@ jobs:
             if [ "$status" != active ]; then echo "- $name is $status" >> tokens.txt
             elif [ -n "$expires" ] && [ "$(date -u -d "$expires" +%s)" -lt "$soon" ]; then echo "- $name expires $expires" >> tokens.txt; fi
           done
+          # Keys whose provider cannot be asked for the end date: written here when the owner makes one (docs/RECOVERY.md).
+          BUFFER_TOKEN_EXPIRES=2028-01-02
+          [ "$(date -u -d "$BUFFER_TOKEN_EXPIRES" +%s)" -ge "$soon" ] || echo "- BUFFER_TOKEN expires $BUFFER_TOKEN_EXPIRES: new key at developers.buffer.com, then update this date" >> tokens.txt
           [ -s tokens.txt ] || exit 0
           cat tokens.txt
-          [ -n "$HOOK" ] || { echo "::error::a Cloudflare token needs renewal and there is no webhook"; exit 1; }
-          MSG="**Cloudflare tokens: Renew**"$'\n'"$(cat tokens.txt)"$'\n'"Steps: docs/DEPLOY.md, Runbook, \"Rotate the Cloudflare token\" (the same for each secret named)."
+          [ -n "$HOOK" ] || { echo "::error::a key needs renewal and there is no webhook"; exit 1; }
+          MSG="**Keys and tokens: Renew**"$'\n'"$(cat tokens.txt)"$'\n'"Steps: docs/DEPLOY.md, Runbook, \"Rotate the Cloudflare token\" (the same for each secret named)."
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" || true
 
   # Threads and Instagram tokens last 60 days; each CI run that posts refreshes them with Meta and writes the new expiry

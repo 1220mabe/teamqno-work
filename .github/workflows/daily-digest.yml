@@ -4,7 +4,8 @@ name: Daily digest
 # of its English sentences, and the template sentences stand whenever the model is off, spent or refused. The note in the
 # private inbox arrives about 20:00 UTC; the edition is on main by about 21:00 and live after the CI run it starts.
 # It stands alone: no other job needs it, it commits only an edition that passed the whole gate, and a refusal ends with a
-# line on the private Discord. Every secret comes before anything the job installs or runs of the repository.
+# line on the private Discord. While the repository variable DIGEST_PUBLISH is not "on" it is a trial: written and checked, then
+# nothing is committed, deployed or posted (the owner keeps it on, docs/ADSENSE.md). Every secret comes before anything the job installs or runs of the repository.
 on:
   schedule:
     - cron: "30 20 * * *" # half an hour after the note; 05:30 in Japan
@@ -182,9 +183,9 @@ jobs:
           bash scripts/digest.sh build "$DAY" "$D"
           bash scripts/digest.sh gate "$DAY" "$D"
           rm -f "$D/note.txt"
-      # What passed, and nothing else: all of it is on the public site an hour later.
+      # What passed, and nothing else: all of it is on the public site an hour later. A trial leaves none of it in the public runner.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.gate.outcome == 'success'
+        if: steps.gate.outcome == 'success' && vars.DIGEST_PUBLISH == 'on'
         with:
           name: digest-drawn
           retention-days: 1
@@ -211,7 +212,7 @@ jobs:
           path: ${{ runner.temp }}/why.txt
   land:
     needs: [write, gate]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.passed == 'true' }} # a skipped draft job is no reason to skip
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.passed == 'true' && vars.DIGEST_PUBLISH == 'on' }} # a skipped draft job is no reason to skip
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -299,7 +300,7 @@ jobs:
           curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$(jq -n --arg c "$MSG" '{content:$c, allowed_mentions:{parse:[]}}')" "$HOOK" > /dev/null || echo "the alert could not be sent"
   tell:
     needs: [write, gate, land]
-    if: ${{ !cancelled() && (failure() || needs.write.result == 'failure' || needs.gate.result == 'failure' || needs.land.result == 'failure' || (needs.write.outputs.day != '' && needs.write.outputs.written != 'true') || (needs.write.outputs.written == 'true' && needs.gate.outputs.passed != 'true') || (needs.gate.outputs.passed == 'true' && needs.land.result != 'success')) }}
+    if: ${{ !cancelled() && (failure() || needs.write.result == 'failure' || needs.gate.result == 'failure' || needs.land.result == 'failure' || (needs.write.outputs.day != '' && needs.write.outputs.written != 'true') || (needs.write.outputs.written == 'true' && needs.gate.outputs.passed != 'true') || (needs.gate.outputs.passed == 'true' && vars.DIGEST_PUBLISH == 'on' && needs.land.result != 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
